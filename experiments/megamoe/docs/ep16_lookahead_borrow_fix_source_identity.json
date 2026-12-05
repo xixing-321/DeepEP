@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "candidate": "r09-lookahead-borrow-fix",
+  "parent": "402393edd6f96e72f6430e0c2c262bc5d7d60cb3",
+  "forward_component": "402393edd6f96e72f6430e0c2c262bc5d7d60cb3",
+  "backward_component": "7ce4267b828f118e5f93c99610dec40d1814b8f8",
+  "production_files": {
+    "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_w8a8_unpermute_layout.hpp": {
+      "component_commit": "402393edd6f96e72f6430e0c2c262bc5d7d60cb3",
+      "git_blob": "cfa564cdfb5cf60594f0057bc323aa359362b772",
+      "sha256": "1b2165b287b2fe16e7e5f93a934c38fa0f64ee81de9bc2d0f7fc49726542b101"
+    },
+    "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_unpermute_forward.hpp": {
+      "component_commit": "402393edd6f96e72f6430e0c2c262bc5d7d60cb3",
+      "git_blob": "799e1e3a52e2c0840d4757502b2137b4cfd64bee",
+      "sha256": "0cb58ae3283f851772326efb9545b9d9f082766cb9d01fd77d15f97e220e7b44"
+    },
+    "experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w8.hpp": {
+      "component_commit": "402393edd6f96e72f6430e0c2c262bc5d7d60cb3",
+      "git_blob": "fc0236f28a50eb6a93abaf41ba8d1c2306b8bc0e",
+      "sha256": "7c64ab65c7bd379adbcebb779ddcc5b12666acfd43e730044f0cd6bcfaa7220b"
+    },
+    "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_dw1_owner.hpp": {
+      "component_commit": "7ce4267b828f118e5f93c99610dec40d1814b8f8",
+      "git_blob": "0bad2632f7b9d9cf980ab6522003cc5944d7e415",
+      "sha256": "343876b7650ccf7efa1ae658e8b10c51d1242f56d514a354adfaa732b57c3218"
+    },
+    "experiments/megamoe/csrc/kernels/mega_moe/mega_moe_w8a8_backward.hpp": {
+      "component_commit": "7ce4267b828f118e5f93c99610dec40d1814b8f8",
+      "git_blob": "9264cb9c2742171cf12e3440b920972e5aa6cfec",
+      "sha256": "412a23e196432cee2be8b2b312d85fd412e56625cba3fb24e65ab3652385f8ad"
+    },
+    "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp": {
+      "component_commit": "7ce4267b828f118e5f93c99610dec40d1814b8f8",
+      "git_blob": "73111b5fb99dbc8bf95e355d9da1109c99994b01",
+      "sha256": "06402b2c34e3f423c3cd1fbe70cba332786cf453ebd9887033be0ea7542d66fa"
+    }
+  },
+  "model_checker_commit": "fddbb2217ca086111889aa86d98a31b4115d9e60",
+  "model_receipt_sha256": {
+    "r07-lookahead-constraints": "ad9a441eaad60f1efcd8c91f1266d1756e8ded350ebf1cc63ec2f6709257606c",
+    "r08-borrow-fix-constraints": "bdc60f6138db7ef02f24c6ab8d33e89f42caee2ebd175c85038ba988e6c868f6"
+  },
+  "excluded": [
+    "unrefined83f",
+    "range830b",
+    "dP58caf"
+  ],
+  "combination_native": "NOT_RUN",
+  "combination_bitwise": "NOT_RUN",
+  "combination_performance_MFU": "NOT_RUN"
+}

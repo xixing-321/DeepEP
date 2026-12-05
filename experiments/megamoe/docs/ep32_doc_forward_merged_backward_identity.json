@@ -1,0 +1,21 @@
+{
+  "forward_donor": "f016ea853bc5eebb5139773c6a91383d44454de8",
+  "backward_donor": "778ff6467f781fdd41e54f76f10ddbf2706c1acf",
+  "runtime_mask": 20,
+  "compiled_mask": 22,
+  "forward_files": {
+    "experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w8.hpp": "75a4240f61a3d6499284a57b31db7e94680ab61f57723f992b51b4e9c7a43647",
+    "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_unpermute_forward.hpp": "f3b114878d62c593a0513ada56d285bb61baad5cf20091fc3a640504a23c7aa9"
+  },
+  "backward_files": {
+    "experiments/megamoe/csrc/kernels/mega_moe/mega_moe_w8a8_backward.hpp": "428c50db6b0bf62bf054ab51c80c52645aac961dd2c73707e00d7e35ae131544",
+    "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp": "8880821b54087676867511ae15b20b54e491de75ecdedf0ab020d44e8ad73d6c",
+    "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_vector_backward.hpp": "ff098dd6cad0cb776971434b13c313a89199968953e2f9c65bd0f261dc139d81",
+    "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_dw1_owner.hpp": "d38068a45e8d44bfbff69371571cbe2a06f2847c57fee5c7e4633201ad2d98be",
+    "experiments/megamoe/csrc/kernels/mega_moe/mega_moe_w8a8_backward_tuned.cpp": "a7b2e2a9cf86e726e5397271f895b4d72e0fd375e1f66795b1699af9e787c9e1"
+  },
+  "shared_files": {
+    "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_shared_bf16.hpp": "6fc3d6dc563f044cd7ed34c0483e53d46356f4dcf3e59b85b1e8e54d305000a5"
+  },
+  "backward_kernel_mask": 22
+}

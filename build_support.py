@@ -305,6 +305,10 @@ def build_configuration(environment=None):
         "INDEPENDENT_SCALE": (0, 1), "DATA_STAGES": (2, 3),
         "SCALE_K_BLOCKS": (2, 4, 8, 16), "WEIGHT_ORDER": tuple(range(9)), "FORWARD_ORDER": tuple(range(9)),
         "PERSISTENT_WGRAD": (0, 1), "WEIGHT_PREFETCH": (0, 1),
+        "EP16_B7": (0, 1), "EP16_B7_TRANSPORT_MASK": tuple(range(-1, 32)),
+        "EP32_B7": (0, 1), "EP32_B7_TRANSPORT_MASK": tuple(range(-1, 32)),
+        "EP32_B7_DW1_OWNER_ROTATE": (0, 1), "EP32_B7_UNPERMUTE": (0, 1),
+        "EP16_B7_DW1_OWNER_ROTATE": (0, 1), "EP16_B7_UNPERMUTE": (0, 1),
     }.items():
         value = env.get("DEEPEP_MEGAMOE_W8A8_" + name, str(choices[0]))
         if value not in {str(x) for x in choices}:
@@ -312,6 +316,30 @@ def build_configuration(environment=None):
         w8a8_tuning[name] = int(value)
     if w8a8_tuning["WEIGHT_PREFETCH"] and not w8a8_tuning["INDEPENDENT_SCALE"]:
         raise RuntimeError("DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH requires INDEPENDENT_SCALE=1")
+    if w8a8_tuning["EP16_B7_DW1_OWNER_ROTATE"] and (
+            not w8a8_tuning["EP16_B7"] or w8a8_tuning["EP16_B7_TRANSPORT_MASK"] != 22):
+        raise RuntimeError("EP16_B7_DW1_OWNER_ROTATE requires EP16_B7=1 and transport mask22")
+    if w8a8_tuning["EP16_B7"]:
+        b7 = {"INDEPENDENT_SCALE": 1, "DATA_STAGES": 3, "SCALE_K_BLOCKS": 16,
+              "WEIGHT_PREFETCH": 1, "WEIGHT_ORDER": 0, "FORWARD_ORDER": 0, "PERSISTENT_WGRAD": 0}
+        if (pipelined_unpermute != "0" or w8a8_tuning["EP16_B7_TRANSPORT_MASK"] < 0 or
+                any(w8a8_tuning[name] != value for name, value in b7.items())):
+            raise RuntimeError("EP16_B7 requires exact B7 policy, other experiments off, and explicit "
+                               "EP16_B7_TRANSPORT_MASK=0..31")
+    if w8a8_tuning["EP32_B7"]:
+        b7 = {"INDEPENDENT_SCALE": 1, "DATA_STAGES": 3, "SCALE_K_BLOCKS": 16,
+              "WEIGHT_PREFETCH": 1, "WEIGHT_ORDER": 0, "FORWARD_ORDER": 0, "PERSISTENT_WGRAD": 0}
+        if (pipelined_unpermute != "0" or w8a8_tuning["EP32_B7_TRANSPORT_MASK"] < 0 or
+                any(w8a8_tuning[name] != value for name, value in b7.items())):
+            raise RuntimeError("EP32_B7 requires exact B7 policy, other experiments off, and explicit "
+                               "EP32_B7_TRANSPORT_MASK=0..31")
+    if w8a8_tuning["EP16_B7_UNPERMUTE"] and (
+            not w8a8_tuning["EP16_B7"] or w8a8_tuning["EP16_B7_TRANSPORT_MASK"] != 22):
+        raise RuntimeError("EP16_B7_UNPERMUTE requires exact EP16_B7 and transport mask 22")
+    for name in ("EP32_B7_DW1_OWNER_ROTATE", "EP32_B7_UNPERMUTE"):
+        if w8a8_tuning[name] and (
+                not w8a8_tuning["EP32_B7"] or w8a8_tuning["EP32_B7_TRANSPORT_MASK"] != 22):
+            raise RuntimeError(name + " requires exact EP32_B7 and transport mask 22")
     ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED", env)
     lineinfo = ep_gmm_fused and enabled("DEEPEP_LINEINFO", env)
     result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine()}

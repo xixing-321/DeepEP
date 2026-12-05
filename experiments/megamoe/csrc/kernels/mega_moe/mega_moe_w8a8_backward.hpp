@@ -9,6 +9,7 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
+#include "common/mega_moe_dw1_owner.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
 #include "epilogue/block_epilogue_swiglu_w8a8_backward.hpp"
 #include "epilogue/topk_grad_reduce.hpp"
@@ -97,9 +98,20 @@ private:
                                         uint32_t column, uint32_t rows, uint32_t columns);
     // Per-Cube cursor, initialized at backward entry before any use.
     uint32_t dw1Expert_, dw1Job_, dw1GradReady_, dw1XReady_;
+    __aicore__ inline uint32_t FirstDw1Job(uint32_t expert) const
+    {
+#if DEEPEP_MEGAMOE_W8A8_EP16_B7_DW1_OWNER_ROTATE || DEEPEP_MEGAMOE_W8A8_EP32_B7_DW1_OWNER_ROTATE
+        // The host gate admits only exact B7 mask22. Keep EP8, other shapes
+        // and other Cube counts on their original ownership even in this image.
+        if (UseDw1OwnerRotation(a.world, a.tokens, a.hidden, a.ffn, a.topk, a.experts, GetBlockNum())) {
+            return Dw1OwnerResidue(GetBlockIdx(), GetBlockNum(), expert, 560U);
+        }
+#endif
+        return GetBlockIdx();
+    }
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
-    __aicore__ inline void RunReadyDw1Tile();
+    __aicore__ inline void RunReadyDw1Tile(bool deferFix = false);
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
     __aicore__ inline uint32_t WeightBytes() const
     {

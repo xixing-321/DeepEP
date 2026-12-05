@@ -1,0 +1,39 @@
+{
+  "upstream": "f016ea853bc5eebb5139773c6a91383d44454de8",
+  "ep32_base": "679be2a",
+  "measured_ep16_component": "cb348e4dec76823e2c04fc97274d0a07b0227e04",
+  "adapted_component_files": {
+    "experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w8.hpp": {
+      "cb348_sha256": "7c64ab65c7bd379adbcebb779ddcc5b12666acfd43e730044f0cd6bcfaa7220b",
+      "merged_sha256": "8af5fd45f78f698f517b703526e19fb0b22e5c64d9647104304aee04797911d0"
+    },
+    "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_dw1_owner.hpp": {
+      "cb348_sha256": "343876b7650ccf7efa1ae658e8b10c51d1242f56d514a354adfaa732b57c3218",
+      "merged_sha256": "d38068a45e8d44bfbff69371571cbe2a06f2847c57fee5c7e4633201ad2d98be"
+    },
+    "experiments/megamoe/csrc/kernels/mega_moe/mega_moe_w8a8_backward.hpp": {
+      "cb348_sha256": "412a23e196432cee2be8b2b312d85fd412e56625cba3fb24e65ab3652385f8ad",
+      "merged_sha256": "428c50db6b0bf62bf054ab51c80c52645aac961dd2c73707e00d7e35ae131544"
+    },
+    "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp": {
+      "cb348_sha256": "06402b2c34e3f423c3cd1fbe70cba332786cf453ebd9887033be0ea7542d66fa",
+      "merged_sha256": "8880821b54087676867511ae15b20b54e491de75ecdedf0ab020d44e8ad73d6c"
+    }
+  },
+  "source_analysis": "MERGED_EP32_GATES_ONLY_PLUS_UPSTREAM",
+  "native_build": "NOT_RUN",
+  "device_bitwise": "NOT_RUN",
+  "performance_MFU": "NOT_RUN",
+  "upstream_unchanged_files": {
+    "docs/train-w8a8-notes/P1-EP32训练性能复现.md": "9cf1594746a5140b7d07420b66700d4b38e9e2822a137a3a3a1eb7d6909c9356",
+    "experiments/megamoe/csrc/kernels/mega_moe/catlass_gmm/mega_moe_bf16_catlass_impl_backward.hpp": "98a354f44fbc2321968ec63181ddf9f878d5b6bbd5c89c46160a54fd52407b7b",
+    "experiments/megamoe/csrc/kernels/mega_moe/mega_moe_bf16_backward.hpp": "25068cb5c59d2cfbea1a6f7d83c30722b5c15a59058c225750d3bca731ca21b7",
+    "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_shared_bf16.hpp": "6fc3d6dc563f044cd7ed34c0483e53d46356f4dcf3e59b85b1e8e54d305000a5",
+    "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_vector_backward.hpp": "ff098dd6cad0cb776971434b13c313a89199968953e2f9c65bd0f261dc139d81"
+  },
+  "upstream_schedule_prefix": {
+    "path": "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp",
+    "before_marker": "__aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()",
+    "sha256": "8cb1133d0b900c2060de5983010395e0a0e7d3c96a1e97c70b4ebd12e90c874f"
+  }
+}

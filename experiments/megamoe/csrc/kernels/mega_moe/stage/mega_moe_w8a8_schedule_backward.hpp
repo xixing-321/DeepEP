@@ -593,7 +593,7 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
             }
         }
         ++dw1Expert_;
-        dw1Job_ = GetBlockIdx();
+        dw1Job_ = FirstDw1Job(dw1Expert_);
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
     }
@@ -608,7 +608,7 @@ __aicore__ inline Gemm::Params FusedTrain::MakeDw1Params(uint32_t expert, uint32
                       Addr(a.dw1 + uint64_t(expert) * 2 * a.ffn * a.hidden * 2), 2 * a.ffn, a.hidden, k);
 }
 
-__aicore__ inline void FusedTrain::RunReadyDw1Tile()
+__aicore__ inline void FusedTrain::RunReadyDw1Tile(bool deferFix)
 {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerRestoreTask restoreBorrower(timer_);
@@ -628,26 +628,49 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile()
                                         columns);
 
     cubeGemm->RunWeightTile(MakeDw1Params(e, k), dw1Job_, a.transposeWeightGrad);
-    SetFlag<HardEvent::FIX_S>(7);
-    WaitFlag<HardEvent::FIX_S>(7);
+    if (!deferFix) {
+        SetFlag<HardEvent::FIX_S>(7);
+        WaitFlag<HardEvent::FIX_S>(7);
+    }
 
     dw1Job_ += GetBlockNum();
 }
 
 __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
 {
+    const bool deferFix = a.udmaStages == 22 &&
+        UseDw1OwnerRotation(a.world, a.tokens, a.hidden, a.ffn, a.topk, a.experts, GetBlockNum());
+    bool pendingFix = false;
+    uint32_t pendingExpert = dw1Expert_;
     for (uint32_t worker = 0; worker < GetBlockNum(); ++worker) {
         auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, e, worker));
         while (ReadGmByPassDCache(ptr) < 1) {
             if (CanRunReadyDw1Tile()) {
-                RunReadyDw1Tile();
-
+                // CanRunReadyDw1Tile may advance across empty/exhausted experts.
+                // Match the final drain's per-expert FIX closure before a new K.
+                if (pendingFix && pendingExpert != dw1Expert_) {
+                    SetFlag<HardEvent::FIX_S>(7);
+                    WaitFlag<HardEvent::FIX_S>(7);
+                    pendingFix = false;
+                }
+                RunReadyDw1Tile(deferFix);
+                if (deferFix) {
+                    pendingFix = true;
+                    pendingExpert = dw1Expert_;
+                }
             } else {
                 const uint64_t begin = GetSystemCycle();
                 while (GetSystemCycle() - begin < 64) {
                 }
             }
         }
+    }
+    // Same-expert tile calls keep their existing ring/UNIT_FLAG protection.
+    // Retire all borrowed FIX writes before any dW2/dX/RestoreStatus user,
+    // including the path that skips dW2. No extra event when nothing borrowed.
+    if (pendingFix) {
+        SetFlag<HardEvent::FIX_S>(7);
+        WaitFlag<HardEvent::FIX_S>(7);
     }
 }
 
@@ -712,7 +735,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
 {
     // dX has already waited for every producer's dZ. Drain the remaining
     // disjoint output tiles in expert order, waiting once for X and once for FIX.
-    for (; dw1Expert_ < a.experts; ++dw1Expert_, dw1Job_ = GetBlockIdx()) {
+    for (; dw1Expert_ < a.experts; ++dw1Expert_, dw1Job_ = FirstDw1Job(dw1Expert_)) {
         const uint32_t rows = Rows(dw1Expert_);
         if (!rows) continue;
         const uint32_t k = (rows + 63U) / 64U * 64U;
@@ -947,7 +970,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // the matching saved Gate/Up tile is already complete for save=none.
         if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
         dw1Expert_ = 0;
-        dw1Job_ = GetBlockIdx();
+        dw1Job_ = FirstDw1Job(dw1Expert_);
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
         ComputeDBTiles();

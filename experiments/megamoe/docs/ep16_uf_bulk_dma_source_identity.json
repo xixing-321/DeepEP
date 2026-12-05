@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "candidate": "r09-uf-bulk-dma",
+  "parent": "4f1bddd46f5d8a3c51cb0edbd5da5f8265b3de2b",
+  "production_delta": {
+    "path": "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_unpermute_forward.hpp",
+    "before_git_blob": "799e1e3a52e2c0840d4757502b2137b4cfd64bee",
+    "before_sha256": "0cb58ae3283f851772326efb9545b9d9f082766cb9d01fd77d15f97e220e7b44",
+    "after_git_blob": "5fc6cc08b11825406e44f3f15fadc37d558655d9",
+    "after_sha256": "8854dc80b09968995396549bf874f6ac892ebdf905357e30c96282b015aa5abc"
+  },
+  "preserved_regions_sha256": {
+    "event_barrier_sequence": "ab60c1fe1ab07acd375bf84ccbf9f0eb9b3070b2ef0456985c44a28adea40e74",
+    "legacy_two_input_load": "28e934086ad42bfac78f1c9e6ccef51cc022fd8dea5b8a341af54b00a3073854",
+    "legacy_accumulation": "a8e3d86633d3ac7eaf49a8adc00c1ac9be8dcec66ffc66f87d7147d34d7fefcc",
+    "shared_output_exit_wrapper": "25f6fa4b538cab1aa6df48c871a94ebe46a8790a05f0633a1bda9a2b3b4b8589"
+  },
+  "bulk_model_fixture_sha256": "bb430d72227e633a268475c36798c51509fa68b8cc814f5aebf42872678f0885",
+  "full8_nonlookahead_fixture_sha256": "fc74076637767cf2da223e9ed1ddd24db9858a375bb3017dfd9d09dfd2b36956",
+  "sdk_admission_sha256": "81b276429ea05b85fdfea2764cef1aca37c9899b4570dde34e0b7f485912c003",
+  "sdk_count_chain": {
+    "element_type": "BF16",
+    "element_bytes": 2,
+    "copy_elements": 28672,
+    "copy_bytes": 57344,
+    "get_c0_size": 32,
+    "get_c0_count": 16,
+    "block_count": 1,
+    "block_len": 1792,
+    "block_len_field": "uint16_t",
+    "documented_check_block_len_max": 65535,
+    "documented_check_block_count_max": 4095,
+    "intrinsic_burst_length_field": "uint32_t",
+    "intrinsic_burst_length_bytes": 57344,
+    "src_gap": 0,
+    "dst_gap": 0,
+    "isDataCopyPad": false,
+    "isPad": true,
+    "left_padding_count": 0,
+    "right_padding_count": 0,
+    "cache_mode": "inherited from source GlobalTensor, unchanged"
+  },
+  "sdk_file_identities": [
+    {
+      "resolved_sdk_path": "/usr/local/Ascend/cann-9.2.0/aarch64-linux/asc/include/basic_api/kernel_operator_data_copy_intf.h",
+      "raw_sha256": "bd91fe606d9178ac2ce03d5b34e987999d16053c39a057b6fc511ed58ca13b75",
+      "normalized_lf_sha256": "02ec8b8ea60148f2d335ec640d31fcf9b2588fe80a5482a11ef84630f50599c1",
+      "capture_name": "r09-sdk-kernel_operator_data_copy_intf.h"
+    },
+    {
+      "resolved_sdk_path": "/usr/local/Ascend/cann-9.2.0/aarch64-linux/asc/impl/basic_api/kernel_operator_data_copy_intf_impl.h",
+      "raw_sha256": "50ccae145df47a81ec1345a3cac3ddcc251b940ef6f86320325c73ee1d06cad1",
+      "normalized_lf_sha256": "9e065fd102602078b0cd7bb62267251a5ac3b5491f01c80fa67fc0111f769345",
+      "capture_name": "r09-sdk-kernel_operator_data_copy_intf_impl.h"
+    },
+    {
+      "resolved_sdk_path": "/usr/local/Ascend/cann-9.2.0/aarch64-linux/asc/include/basic_api/kernel_struct_data_copy.h",
+      "raw_sha256": "845b44ae3519a6817936a571ed7a048196e55cf154d3b76274dc19094dbce2ac",
+      "normalized_lf_sha256": "845b44ae3519a6817936a571ed7a048196e55cf154d3b76274dc19094dbce2ac",
+      "capture_name": "r09-sdk-kernel_struct_data_copy.h"
+    },
+    {
+      "resolved_sdk_path": "/usr/local/Ascend/cann-9.2.0/aarch64-linux/asc/impl/basic_api/kernel_operator_data_copy_base_impl.h",
+      "raw_sha256": "c43d21eea5ad53d078caed1ca4d559605be2559356158d4d4890a2b7b24a1eff",
+      "normalized_lf_sha256": "c43d21eea5ad53d078caed1ca4d559605be2559356158d4d4890a2b7b24a1eff",
+      "capture_name": "r09-sdk-kernel_operator_data_copy_base_impl.h"
+    },
+    {
+      "resolved_sdk_path": "/usr/local/Ascend/cann-9.2.0/aarch64-linux/asc/impl/basic_api/kernel_operator_data_copy_check.h",
+      "raw_sha256": "7f5577942a05b6b0281e7af46ad50934118a8ad980db900f3bd35e769ad2390c",
+      "normalized_lf_sha256": "7f5577942a05b6b0281e7af46ad50934118a8ad980db900f3bd35e769ad2390c",
+      "capture_name": "r09-sdk-kernel_operator_data_copy_check.h"
+    },
+    {
+      "resolved_sdk_path": "/usr/local/Ascend/cann-9.2.0/aarch64-linux/asc/impl/basic_api/dav_3510/kernel_operator_data_copy_impl.h",
+      "raw_sha256": "6fbe664ed6e0d846549b425a6b0d60e697a24fda1e0b6829f11a33f4ae7a41d9",
+      "normalized_lf_sha256": "6fbe664ed6e0d846549b425a6b0d60e697a24fda1e0b6829f11a33f4ae7a41d9",
+      "capture_name": "r09-sdk-kernel_operator_data_copy_impl.h"
+    },
+    {
+      "resolved_sdk_path": "/usr/local/Ascend/cann-9.2.0/aarch64-linux/asc/impl/basic_api/utils/kernel_utils_constants.h",
+      "raw_sha256": "7693a820acd19b6635a7ed85a56d17c66322a9003e60849e2f33628a4cb92173",
+      "normalized_lf_sha256": "7693a820acd19b6635a7ed85a56d17c66322a9003e60849e2f33628a4cb92173",
+      "capture_name": "r09-sdk-kernel_utils_constants.h"
+    },
+    {
+      "raw_sha256": "0b5494e9832f181355c453cb2659c580360015988ac3c2546243edfafd87e53a",
+      "capture_name": "r09-sdk-c0def-kernel_utils_base.h"
+    }
+  ],
+  "native_lowering": "NOT_RUN",
+  "device_bitwise": "NOT_RUN",
+  "performance_MFU": "NOT_RUN"
+}
