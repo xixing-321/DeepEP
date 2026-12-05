@@ -183,6 +183,29 @@ def test_real_tile_coordinates_and_multiple_wait_intervals(timer, tmp_path):
     trace = timer.chrome_events(events, 100000)
     assert sum(e["dur"] for e in trace if e["args"]["event_family"] == "AIC_GMM1") == 7
     assert sum(e["dur"] for e in trace if e["cat"] == "wait") == 3
+    assert {e["name"] for e in trace if e["args"]["event_family"] == "AIC_GMM1"} == {"AIC_GMM1 e2 m384 n256"}
+    assert not any(e["cat"] == "wait" for e in timer.chrome_events(events, 100000, include_wait=False))
+
+
+@pytest.mark.parametrize("name,core", [("AIC_SYNC_WAIT", 0), ("AIV_SYNC_WAIT", 1), ("AIV_FINAL_CROSS_RANK_WAIT", 1)])
+def test_standalone_wait_annotations_do_not_imply_tile_coordinates(timer, tmp_path, name, core):
+    raw, layout = raw_buffer(timer, with_waves=True)
+    if name in timer.p.FIXED_NAMES:
+        offset = timer.p.HEADER_WORDS + core * layout["stride"] + timer.p.FIXED_NAMES.index(name) * 2
+        raw[offset : offset + 2] = array("q", [101000, 102000])
+    else:
+        put_event(timer, raw, layout, name, 0, 101000, 102000, core=core)
+    path = tmp_path / "wait.bin"
+    path.write_bytes(raw.tobytes())
+    events, _ = timer.decode(path, 0)
+    wait = next(e for e in events if e["name"] == name)
+    assert wait["task"] == {"wait_tile_detail": True}
+    trace = next(e for e in timer.chrome_events(events, 100000) if e["cat"] == "wait")
+    assert trace["name"] == name
+    assert (trace["ts"], trace["dur"]) == (1, 1)
+    assert trace["args"]["wait_tile_detail"] is True
+    assert "row_start" not in trace["args"] and "n_start" not in trace["args"]
+    assert wait["task"] == {"wait_tile_detail": True}
     assert not any(e["cat"] == "wait" for e in timer.chrome_events(events, 100000, include_wait=False))
 
 

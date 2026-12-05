@@ -593,7 +593,7 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
             }
         }
         ++dw1Expert_;
-        dw1Job_ = GetBlockIdx();
+        dw1Job_ = FirstDw1Job(dw1Expert_);
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
     }
@@ -712,7 +712,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
 {
     // dX has already waited for every producer's dZ. Drain the remaining
     // disjoint output tiles in expert order, waiting once for X and once for FIX.
-    for (; dw1Expert_ < a.experts; ++dw1Expert_, dw1Job_ = GetBlockIdx()) {
+    for (; dw1Expert_ < a.experts; ++dw1Expert_, dw1Job_ = FirstDw1Job(dw1Expert_)) {
         const uint32_t rows = Rows(dw1Expert_);
         if (!rows) continue;
         const uint32_t k = (rows + 63U) / 64U * 64U;
@@ -947,7 +947,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // the matching saved Gate/Up tile is already complete for save=none.
         if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
         dw1Expert_ = 0;
-        dw1Job_ = GetBlockIdx();
+        dw1Job_ = FirstDw1Job(dw1Expert_);
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
         ComputeDBTiles();

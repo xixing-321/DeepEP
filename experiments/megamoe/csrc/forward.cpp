@@ -379,7 +379,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
 #if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
     if (tiling.numMaxTokensPerRank == 4096 && tiling.maxOutputSize == 32768 && local.args.f == 2560 &&
         local.args.gateUp && !local.args.recompute &&
-        UseW8A8Tuning(tiling.epWorldSize, m, h, n / 2, k, e, udma_stages, limit, bool(local.args.mxW2.data),
+        UseW8A8TrainingTuning(tiling.epWorldSize, m, h, n / 2, k, e, udma_stages, limit, bool(local.args.mxW2.data),
                       save_gate_up, !save_dispatched_x, dispatch_bf16, fp32_topk))
         launch = &mega_moe_w8a8_training_forward_tuned_do;
 #endif

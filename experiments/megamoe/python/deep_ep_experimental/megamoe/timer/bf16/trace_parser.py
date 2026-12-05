@@ -216,7 +216,8 @@ def chrome_events(events, origin, *, include_wait=True):
                 continue
             task = event["task"]
             label = name
-            if task:
+            # Standalone waits can carry only display annotations, without tile coordinates.
+            if task and (not is_wait or task.keys() - {"wait_tile_detail", "producer_plane"}):
                 if "expert_id" in task:
                     label += f" e{task['expert_id']}"
                 label += f" m{task['row_start']} n{task['n_start']}"
