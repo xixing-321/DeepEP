@@ -154,6 +154,7 @@ def test_beta_never_silently_enabled(build, value):
     ("PIPELINED_UNPERMUTE", "yes"), ("INDEPENDENT_SCALE", "2"),
     ("DATA_STAGES", "4"), ("SCALE_K_BLOCKS", "3"),
     ("WEIGHT_ORDER", "9"), ("FORWARD_ORDER", "9"), ("WEIGHT_PREFETCH", "yes"), ("PERSISTENT_WGRAD", "-1"),
+    ("SHARED_ADD_VF", "2"),
 ])
 def test_invalid_w8a8_candidate_rejected_before_sdk(build, option, value):
     name = "DEEPEP_MEGAMOE_W8A8_" + option
@@ -164,10 +165,10 @@ def test_invalid_w8a8_candidate_rejected_before_sdk(build, option, value):
 def test_w8a8_candidate_isolates_native_build_cache(build):
     baseline = {"megamoe": {"w8a8_pipelined_unpermute": "0", "w8a8_tuning": {
         "INDEPENDENT_SCALE": 0, "DATA_STAGES": 2, "SCALE_K_BLOCKS": 2,
-        "WEIGHT_ORDER": 0, "FORWARD_ORDER": 0, "WEIGHT_PREFETCH": 0, "PERSISTENT_WGRAD": 0}}}
+        "WEIGHT_ORDER": 0, "FORWARD_ORDER": 0, "WEIGHT_PREFETCH": 0, "PERSISTENT_WGRAD": 0, "SHARED_ADD_VF": 0}}}
     before = build.build_cache_key(baseline)
     for option, value in [("INDEPENDENT_SCALE", 1), ("DATA_STAGES", 3),
-                          ("SCALE_K_BLOCKS", 16), ("WEIGHT_ORDER", 8), ("FORWARD_ORDER", 4), ("WEIGHT_PREFETCH", 1), ("PERSISTENT_WGRAD", 1)]:
+                          ("SCALE_K_BLOCKS", 16), ("WEIGHT_ORDER", 8), ("FORWARD_ORDER", 4), ("WEIGHT_PREFETCH", 1), ("PERSISTENT_WGRAD", 1), ("SHARED_ADD_VF", 1)]:
         tuning = {**baseline["megamoe"]["w8a8_tuning"], option: value}
         changed = {"megamoe": {**baseline["megamoe"], "w8a8_tuning": tuning}}
         assert build.build_cache_key(changed) != before

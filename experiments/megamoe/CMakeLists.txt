@@ -28,7 +28,7 @@ if(NOT DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE MATCHES "^[01]$")
 endif()
 list(APPEND megamoe_definitions DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE=${DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE})
 # Experimental candidates are fingerprinted by build_support.py and remain off by default.
-foreach(item IN ITEMS INDEPENDENT_SCALE DATA_STAGES SCALE_K_BLOCKS WEIGHT_ORDER FORWARD_ORDER PERSISTENT_WGRAD WEIGHT_PREFETCH)
+foreach(item IN ITEMS INDEPENDENT_SCALE DATA_STAGES SCALE_K_BLOCKS WEIGHT_ORDER FORWARD_ORDER PERSISTENT_WGRAD WEIGHT_PREFETCH SHARED_ADD_VF)
     if(item STREQUAL "DATA_STAGES" OR item STREQUAL "SCALE_K_BLOCKS")
         set(default_value "2")
     else()
@@ -124,8 +124,8 @@ if(api_header)
 endif()
 
 file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
-# Compile the baseline with every experimental switch disabled. A second,
-# namespace-isolated W8A8 image is built only when a policy is requested.
+# Disable EP8 tuning in the normal image. The EP64 shared-add candidate below
+# has its own gate; the namespace-isolated image is for EP8 tuning policies.
 set(has_w8a8_tuning 0)
 if(DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE OR DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE OR
    DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER OR DEEPEP_MEGAMOE_W8A8_FORWARD_ORDER OR DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD)
@@ -139,6 +139,8 @@ foreach(item IN ITEMS PIPELINED_UNPERMUTE INDEPENDENT_SCALE WEIGHT_ORDER FORWARD
 endforeach()
 list(APPEND baseline_device_flags -DDEEPEP_MEGAMOE_W8A8_DATA_STAGES=2
     -DDEEPEP_MEGAMOE_W8A8_SCALE_K_BLOCKS=2)
+# EP64 does not use the EP8 tuned dispatch gate.
+list(APPEND baseline_device_flags "-DDEEPEP_MEGAMOE_W8A8_SHARED_ADD_VF=${DEEPEP_MEGAMOE_W8A8_SHARED_ADD_VF}")
 set(megamoe_entries mega_moe mega_moe_w8a8_backward)
 if(has_w8a8_tuning)
     list(APPEND megamoe_entries mega_moe_w8a8_forward_tuned mega_moe_w8a8_backward_tuned)

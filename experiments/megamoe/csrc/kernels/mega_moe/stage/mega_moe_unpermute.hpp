@@ -13,6 +13,7 @@
 #define MEGA_MOE_UNPERMUTE_H
 
 #include "../common/mega_moe_mxfp8_utils.hpp"
+#include "../common/mega_moe_shared_add_vf.hpp"
 #include "common/mega_moe_utils.hpp"
 #include "../common/mega_moe_utils.hpp"
 
@@ -186,6 +187,14 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.inputBufferCount; ++bufferIdx) {
         SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(bufferIdx));
     }
+#if DEEPEP_MEGAMOE_W8A8_SHARED_ADD_VF
+    bool sharedAddVF = false;
+    if constexpr (TopkWeightsPrefetch && CombineMode == COMBINE_NO_QUANT) {
+        sharedAddVF = common.worldSize == 64U && common.tokenNum == 4096U &&
+                      common.tokenHiddenDim == 7168U && common.topK == 8U && context.sharedOutput != 0 &&
+                      (common.moeExpertPerRank == 4U || common.moeExpertPerRank == 8U);
+    }
+#endif
     int32_t readyGroup = -1;
     for (int32_t localIdx = 0; localIdx < batchTokenCount; ++localIdx) {
         int32_t tokenIdx = jobOffset + batchTokenOffset + localIdx;
@@ -208,17 +217,28 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
             shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(context.sharedOutput));
             shared.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             auto input = scratch.dataResTensor[bufferConfig.bf16SlotElementCount];
-            auto fp = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount];
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             DataCopy(input, shared[uint64_t(tokenIdx) * common.tokenHiddenDim], common.tokenHiddenDim);
             SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
             PipeBarrier<PIPE_V>();
-            Cast(scratch.dataResFp32Tensor, scratch.dataResTensor, RoundMode::CAST_NONE, common.tokenHiddenDim);
-            Cast(fp, input, RoundMode::CAST_NONE, common.tokenHiddenDim);
-            PipeBarrier<PIPE_V>();
-            Add(scratch.dataResFp32Tensor, scratch.dataResFp32Tensor, fp, common.tokenHiddenDim);
-            PipeBarrier<PIPE_V>();
-            Cast(scratch.dataResTensor, scratch.dataResFp32Tensor, RoundMode::CAST_RINT, common.tokenHiddenDim);
+#if DEEPEP_MEGAMOE_W8A8_SHARED_ADD_VF
+            if (sharedAddVF) {
+                AddRoundedSharedOutputVF(
+                    reinterpret_cast<__ubuf__ bfloat16_t*>(scratch.dataResTensor.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr()), common.tokenHiddenDim);
+                // Retire VF reads before returning the shared-input slot to MTE2.
+                PipeBarrier<PIPE_V>();
+            } else
+#endif
+            {
+                auto fp = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount];
+                Cast(scratch.dataResFp32Tensor, scratch.dataResTensor, RoundMode::CAST_NONE, common.tokenHiddenDim);
+                Cast(fp, input, RoundMode::CAST_NONE, common.tokenHiddenDim);
+                PipeBarrier<PIPE_V>();
+                Add(scratch.dataResFp32Tensor, scratch.dataResFp32Tensor, fp, common.tokenHiddenDim);
+                PipeBarrier<PIPE_V>();
+                Cast(scratch.dataResTensor, scratch.dataResFp32Tensor, RoundMode::CAST_RINT, common.tokenHiddenDim);
+            }
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         }
         SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID3>();

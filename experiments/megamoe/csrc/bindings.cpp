@@ -24,6 +24,7 @@ PYBIND11_MODULE(_C, module)
     module.attr("quantized_enabled") = true;
     module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
+    module.attr("w8a8_shared_add_vf") = bool(DEEPEP_MEGAMOE_W8A8_SHARED_ADD_VF);
 #ifdef DEEPEP_MEGAMOE_UDMA
     module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
 #endif
