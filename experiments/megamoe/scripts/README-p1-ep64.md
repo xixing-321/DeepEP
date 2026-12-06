@@ -6,7 +6,7 @@
 
 八台都进入对应的 Torch/torch_npu 环境并加载 CANN。源码使用包含 `run_p1_ep64.sh` 的同一个 `train-w8a8` 提交。下面假设源码目录和结果目录在八台可访问的 Share 上。
 
-需要两份 wheel。性能版编译时 `DEEPEP_MEGAMOE_TIMER=OFF`，打点版用 `DEEPEP_MEGAMOE_TIMER=ON`。两份都开启 `DEEPEP_BUILD_MEGAMOE`、`DEEPEP_MEGAMOE_UDMA` 和 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER`，`DEEPEP_MEGAMOE_TIMER_DETAIL=OFF`。两个 wheel 可以同名，脚本按目录区分。已编好这两份就直接执行下方命令。
+需要两份 wheel。性能版编译时 `DEEPEP_MEGAMOE_TIMER=OFF`，打点版用 `DEEPEP_MEGAMOE_TIMER=ON`。两份都开启 `DEEPEP_BUILD_MEGAMOE`、`DEEPEP_MEGAMOE_UDMA`，`DEEPEP_MEGAMOE_TIMER_DETAIL=OFF`。使用已包含运行时 launch-barrier 接口的新源码构建一次，不再设置旧的编译期开关。两个 wheel 可以同名，脚本按目录区分。已编好这两份就直接执行下方命令。
 
 先在节点 0 改这五个值，然后整段复制执行。两个 wheel 路径可从各自构建日志的 `[BUILD] Installed:` 查到。
 
@@ -58,7 +58,7 @@ export MASTER_PORT=29571 P1_RUN_ID=p1-w8a8-ep64-01
 ```bash
 TIMER=ON
 DEEPEP_BUILD_MEGAMOE=ON DEEPEP_MEGAMOE_UDMA=ON \
-  DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON DEEPEP_MEGAMOE_TIMER="$TIMER" \
+  DEEPEP_MEGAMOE_TIMER="$TIMER" \
   DEEPEP_MEGAMOE_TIMER_DETAIL=OFF \
   bash "$DEEPEP_REPO/experiments/megamoe/scripts/build.sh"
 ```
@@ -72,10 +72,13 @@ DEEPEP_BUILD_MEGAMOE=ON DEEPEP_MEGAMOE_UDMA=ON \
 ```bash
 source /mnt/share/你的目录/p1-ep64/ep64.env
 NODE_RANK=0 LOCAL_IPV4=本机通信IPv4
+export DEEPEP_MEGAMOE_LAUNCH_BARRIER=0
 bash "$DEEPEP_REPO/experiments/megamoe/scripts/run_p1_ep64.sh" run "$NODE_RANK" "$LOCAL_IPV4"
 ```
 
 默认占用主节点 TCP 29571–29576。遇到端口冲突，在第 1 步改 `MASTER_PORT`，并换一个新的 `P1_RUN_ID`。两份 wheel 校验一致时会直接复用。
+
+`DEEPEP_MEGAMOE_LAUNCH_BARRIER` 默认 `0`、只接受 `0/1`，在 `_C` 首次导入时读取。脚本的 kernel/capture `device` 采样仍会临时开启 barrier 并恢复原状态；Event 阶段沿用环境初值。若另用 `1` 做诊断，八节点统一设置并换新 run ID，Event 会包含 barrier 等待；两次环境切换无需重编。它要求同一已初始化 SHMEM 域的全部 PE 与 EP 组一致并按同序调用，在当前计算流调用 `barrier_all_on_stream`，不保证精确同时入核，也不校准跨 rank 时钟。默认正式对照保持 `0`，整网诊断见[接入说明](../../../docs/train-w8a8-notes/MegaMoE-整网训练接入配置.md)。
 
 ## 3. 看结果
 

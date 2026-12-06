@@ -6,11 +6,12 @@ import json
 
 @contextmanager
 def device_entry(mode):
+    """Override the runtime setting for this sample, then restore the prior state."""
     from deep_ep_experimental.megamoe import _C
 
     toggle = getattr(_C, "_set_bench_launch_barrier", None)
     if mode == "device" and toggle is None:
-        raise RuntimeError("device entry requires DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON")
+        raise RuntimeError("device entry requires a wheel exposing _set_bench_launch_barrier; rebuild the current source")
     previous = toggle(mode == "device") if toggle else False
     try:
         yield

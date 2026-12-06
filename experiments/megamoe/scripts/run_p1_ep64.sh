@@ -14,6 +14,8 @@ Use the same MASTER_ADDR (node 0 IPv4), MASTER_PORT and P1_RUN_ID on all nodes.
 Run build once, then run on all eight nodes with NODE_RANK 0 through 7.
 Activate a Torch/torch_npu Python environment and source the CANN environment first.
 Optional: PYTHON, P1_UDMA_MASK (overrides the wheel default), P1_TRACE_RANKS (default 0-7).
+Optional for run: P1_EXPECT_PAIR=0 or 1 (checks the wheel; does not enable the feature).
+Optional runtime: DEEPEP_MEGAMOE_LAUNCH_BARRIER=0 or 1 (default 0; recorded below).
 The base port and the following five ports are reserved for this run.
 EOF
 }
@@ -44,6 +46,13 @@ make_env() {
 }
 
 if [[ $action == run ]]; then
+    launch_barrier=${DEEPEP_MEGAMOE_LAUNCH_BARRIER-0}
+    [[ $launch_barrier =~ ^[01]$ ]] || die "DEEPEP_MEGAMOE_LAUNCH_BARRIER must be 0 or 1"
+    expected_pair=${P1_EXPECT_PAIR-}
+    if [[ ${P1_EXPECT_PAIR+x} ]]; then
+        [[ $expected_pair =~ ^[01]$ ]] || die "P1_EXPECT_PAIR must be 0 or 1 when set"
+        export P1_EXPECT_PAIR
+    fi
     node_rank=$2
     local_ip=$3
     [[ $node_rank =~ ^[0-7]$ ]] || die "NODE_RANK must be 0 through 7"
@@ -76,7 +85,6 @@ if [[ $action == build ]]; then
         log=$wheel_root/$mode/build.log
         env DEEPEP_BUILD_MEGAMOE=ON DEEPEP_MEGAMOE_UDMA=ON \
             DEEPEP_MEGAMOE_TIMER="$timer" DEEPEP_MEGAMOE_TIMER_DETAIL=OFF \
-            DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON \
             DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE=0 DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE=0 \
             DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH=0 DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER=0 \
             DEEPEP_MEGAMOE_W8A8_FORWARD_ORDER=0 DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD=0 \
@@ -113,26 +121,79 @@ export SHMEM_UDMA_CONNECT_TIMEOUT_MS="${SHMEM_UDMA_CONNECT_TIMEOUT_MS:-300000}"
 export TORCH_GLOO_LAZY_INIT="${TORCH_GLOO_LAZY_INIT:-1}"
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export P1_DEEPEP_REPO="$repo"
-printf 'commit=%s\nmask=%s\nmaster=%s\nport=%s\n' "$commit" "${mask:-wheel-default}" "$master" "$port" > "$node_out/config.txt"
+printf 'commit=%s\nmask=%s\nmaster=%s\nport=%s\nexpected_pair=%s\nlaunch_barrier_env=%s\n' "$commit" "${mask:-wheel-default}" "$master" "$port" "${expected_pair:-unchecked}" "$launch_barrier" > "$node_out/config.txt"
+
+# Load the wheel before run_training.py prepends the source checkout to sys.path.
+# Loading core first also validates and preloads the wheel's bundled SHMEM.
+cat > "$local_work/p1_identity.py" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def load_wheel(mode):
+    import torch_npu
+    import deep_ep
+
+    prefix = Path(sys.prefix).resolve()
+    identity = dict(prefix=str(prefix), mode=mode, rank=os.environ.get("RANK"))
+
+    def record(name, filename):
+        path = Path(filename).resolve()
+        if not path.is_relative_to(prefix):
+            raise RuntimeError(f"Wrong installed {name} path: {path}; expected under {prefix}")
+        identity[name] = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    record("deep_ep", deep_ep.__file__)
+    from deep_ep._native import require_native
+    core = require_native("P1 isolated wheel preload")
+    record("core", core.__file__)
+    from deep_ep_experimental.megamoe import _C
+    record("megamoe", _C.__file__)
+    kernel = Path(_C.__file__).resolve().with_name("libmegamoe_kernel.so").resolve()
+    mapped = set()
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) == 6 and Path(fields[5].removesuffix(" (deleted)")).name == kernel.name:
+            if fields[5].endswith(" (deleted)"):
+                raise RuntimeError("Loaded MegaMoE kernel has been deleted")
+            mapped.add(Path(fields[5]).resolve())
+    if mapped != {kernel}:
+        raise RuntimeError(f"Wrong loaded MegaMoE kernel: {mapped}; expected {kernel}")
+    record("megamoe_kernel", kernel)
+    pair = getattr(_C, "w8a8_dispatch_pair", None)
+    expected_pair = os.environ.get("P1_EXPECT_PAIR")
+    if expected_pair is not None:
+        if expected_pair not in ("0", "1"):
+            raise RuntimeError("P1_EXPECT_PAIR must be 0 or 1 when set")
+        if pair is None or bool(pair) != bool(int(expected_pair)):
+            raise RuntimeError(f"Wrong dispatch_pair: {pair}; expected {expected_pair}")
+    if mode not in ("perf", "timer") or bool(_C.timer_enabled) != (mode == "timer"):
+        raise RuntimeError(f"Wrong Timer setting for {mode}")
+    get_barrier = getattr(_C, "_get_bench_launch_barrier", None)
+    identity.update(dispatch_pair=None if pair is None else bool(pair),
+                    expected_pair=expected_pair, timer_enabled=bool(_C.timer_enabled),
+                    launch_barrier=None if get_barrier is None else bool(get_barrier()))
+    print("P1_NATIVE_IDENTITY " + json.dumps(identity, sort_keys=True), flush=True)
+    return _C
+PY
 
 for mode in perf timer; do
     make_env "$local_work/$mode"
     py="$local_work/$mode/bin/python"
     "$py" -m pip install --no-deps --force-reinstall "$wheel_root/$mode/$(<"$wheel_root/$mode/wheel.txt")"
     "$py" - "$mode" <<'PY' | tee "$node_out/$mode-env.txt"
-from pathlib import Path
 import sys
 import torch
 import torch_npu
-from deep_ep_experimental.megamoe import _C
+from p1_identity import load_wheel
 
 mode = sys.argv[1]
-if not Path(_C.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
-    raise RuntimeError(f"Wrong MegaMoE wheel: {_C.__file__}")
-if bool(_C.timer_enabled) != (mode == "timer"):
-    raise RuntimeError(f"Wrong Timer setting for {mode}")
+_C = load_wheel(mode)
 if not callable(getattr(_C, "_set_bench_launch_barrier", None)):
-    raise RuntimeError("Build with DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON")
+    raise RuntimeError("Rebuild the current source for runtime launch-barrier control")
 if not hasattr(_C, "training_udma_qps") or not _C.w8a8_default_udma_stages:
     raise RuntimeError("Expected a UDMA-capable W8A8 wheel")
 if torch.npu.device_count() != 8:
@@ -142,17 +203,18 @@ print(f"Timer={bool(_C.timer_enabled)} default_mask={_C.w8a8_default_udma_stages
 PY
 done
 
-# Append only the checkout's test sources. The installed wheel supplies the runtime.
+# Preload the wheel before the test entry point changes sys.path.
 cat > "$local_work/worker.py" <<'PY'
 import os
 from pathlib import Path
 import runpy
 import sys
 
-import torch_npu
+from p1_identity import load_wheel
 
 if (os.environ["WORLD_SIZE"], os.environ["LOCAL_WORLD_SIZE"]) != ("64", "8"):
     raise RuntimeError("P1 EP64 requires eight nodes with eight ranks each")
+load_wheel(os.environ["P1_WHEEL_MODE"])
 repo = Path(os.environ["P1_DEEPEP_REPO"])
 sys.path.append(str(repo))
 runpy.run_path(str(repo / "experiments/megamoe/tests/w8a8/run_training.py"), run_name="__main__")
@@ -180,6 +242,7 @@ launch() {
     local phase=$1 mode=$2 phase_port=$3
     shift 3
     export DEEPEP_SHMEM_ENDPOINT="tcp://$master:$((phase_port + 1))"
+    export P1_WHEEL_MODE="$mode"
     printf 'EP64 %s: node=%s mask=%s output=%s\n' "$phase" "$node_rank" "${mask:-wheel-default}" "$run/$phase"
     "$local_work/$mode/bin/python" -m torch.distributed.run \
         --nnodes=8 --nproc-per-node=8 --node-rank="$node_rank" \
@@ -200,8 +263,9 @@ from pathlib import Path
 from statistics import median
 import sys
 
-import torch_npu
-from deep_ep_experimental.megamoe import _C
+from p1_identity import load_wheel
+
+_C = load_wheel("timer")
 
 root = Path(sys.argv[1])
 ideal = 6 * 4096 * 7168 * 2560 * 9 / (864 * 1e9)

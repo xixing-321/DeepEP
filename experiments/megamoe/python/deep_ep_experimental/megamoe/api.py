@@ -161,10 +161,14 @@ class SymmBuffer:
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         udma_stages = 0
+        launch_barrier = None
         if gmm1_save_type is None:
             gmm1_save_type = "mxfp8" if w8a8_training else "bf16"
         error = None
         try:
+            if bf16 or w8a8_training:
+                getter = getattr(_extension(), "_get_bench_launch_barrier", None)
+                launch_barrier = bool(getter()) if callable(getter) else None
             stage_transport = bf16 or mma_type == "fp8xfp8"
             udma_available = stage_transport and hasattr(_extension(), "training_udma_qps")
             if need_grad and udma_available:
@@ -261,6 +265,7 @@ class SymmBuffer:
             udma_stages,
             route_weight_before_quant,
             variable_token_counts,
+            launch_barrier,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()

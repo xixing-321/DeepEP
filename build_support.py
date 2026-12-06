@@ -304,7 +304,7 @@ def build_configuration(environment=None):
     for name, choices in {
         "INDEPENDENT_SCALE": (0, 1), "DATA_STAGES": (2, 3),
         "SCALE_K_BLOCKS": (2, 4, 8, 16), "WEIGHT_ORDER": tuple(range(9)), "FORWARD_ORDER": tuple(range(9)),
-        "PERSISTENT_WGRAD": (0, 1), "WEIGHT_PREFETCH": (0, 1),
+        "PERSISTENT_WGRAD": (0, 1), "WEIGHT_PREFETCH": (0, 1), "DISPATCH_PAIR": (0, 1),
     }.items():
         value = env.get("DEEPEP_MEGAMOE_W8A8_" + name, str(choices[0]))
         if value not in {str(x) for x in choices}:
@@ -405,7 +405,6 @@ def build_configuration(environment=None):
         result["CATLASS_ROOT"] = str(catlass.resolve())
         result["megamoe"].update(torch=torch.__version__, torch_npu=torch_npu.__version__, catlass=revision)
         result["megamoe"]["udma"] = enabled("DEEPEP_MEGAMOE_UDMA", env)
-        result["megamoe"]["bench_launch_barrier"] = enabled("DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER", env)
     result["compiler_sha256"] = hashlib.sha256(Path(compiler).read_bytes()).hexdigest()
     result["compiler_version_sha256"] = hashlib.sha256(compiler_version).hexdigest()
     print(f"Host C++ compiler: {compiler}", flush=True)
@@ -588,9 +587,6 @@ class CMakeBuild(build_ext):
         arguments.append(f"-DDEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE={megamoe.get('w8a8_pipelined_unpermute', '0')}")
         for name, value in megamoe.get("w8a8_tuning", {}).items():
             arguments.append(f"-DDEEPEP_MEGAMOE_W8A8_{name}={value}")
-        arguments.append(
-            f"-DDEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER={'ON' if megamoe.get('bench_launch_barrier') else 'OFF'}"
-        )
         if ep_gmm_fused:
             arguments.extend(
                 [

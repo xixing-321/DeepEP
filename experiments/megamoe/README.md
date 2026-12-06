@@ -426,7 +426,13 @@ python -m pytest experiments/megamoe/tests -q
 
 BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和对应的反向分别采样，进入每个阶段前先等各卡完成上一阶段。两种模式都统计 profiler 中融合 kernel 的 Duration，每轮取最慢 rank，再计算 P50。
 
-正式 wheel 默认以 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=OFF` 构建。需要对齐设备启动时，用 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON` 构建测试 wheel，再在验证脚本中指定 `--kernel-benchmark device`。只有此采样模式会在计算流上紧邻 kernel 发射前插入设备 barrier。各 rank 的 `*.intervals.json` 记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。加 `--timer` 时以相同方式另采一对前反向。
+训练 launch barrier 改为运行时开关 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=0/1`，默认 `0`，只在 MegaMoE `_C` 首次导入时读取。先重建并安装含此接口的新版 native；已有旧 wheel 不会因设置新变量而获得此功能，此后 OFF/ON 切换只需启动新进程，无需重编。`_set_bench_launch_barrier(bool)` 始终提供并返回原状态，`_get_bench_launch_barrier()` 读取当前有效状态。`--kernel-benchmark device` 临时开启，`host` 临时关闭，退出采样作用域后恢复原状态（包括环境初值为 `1` 的情形）。
+
+开启后，在当前计算流上、W8A8 训练和 BF16 Plan 前/反向融合 kernel 发射前调用 SHMEM `barrier_all_on_stream`；包括 BF16 `need_grad=False` 的 forward，不覆盖 W4A8/W8A8 推理入口。这要求同一已初始化 SHMEM 域内全部 PE 按相同顺序到达，且该域成员与本次 EP 组一致；不能用其他组的部分 rank 代替。它减少入核偏斜，不保证精确同时启动，也不校准跨 rank 时钟。各 rank 的 `*.intervals.json` 记录起点、时长及独立 barrier 结束到 kernel 开始的间隔，单位为 µs；融合 kernel Duration 不包含该独立 barrier。加 `--timer` 时以相同方式另采一对前反向。
+
+新版 BF16（包括 `need_grad=False`）与 W8A8 训练在 `SymmBuffer` 构造时，将有效 barrier 状态加入已有 `collective_check`，在 SHMEM 初始化前核对各 rank 一致，不新增 collective；构造后动态切换仍需各 rank 的值与调用顺序一致。旧库缺少 getter 时记录 `None`，不代表支持新环境变量。
+
+整网可用相同 wheel 做运行时 OFF/ON 诊断；包含调用的 step/Event 会计入 barrier 及其等待，不能只凭融合 kernel 变短声称整步变快。它不是永久推荐的训练默认配置，完整条件与归档口径见[整网训练接入配置](../../docs/train-w8a8-notes/MegaMoE-整网训练接入配置.md)。主机测试不等于设备、图捕获或 PP 调度已验证。
 
 W8A8 训练示例（8 卡）：
 

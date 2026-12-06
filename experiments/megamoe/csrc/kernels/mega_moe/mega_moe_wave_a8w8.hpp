@@ -654,6 +654,17 @@ template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::DispatchAndSendReadyRows()
 {
     const auto slots = params_.tilingData->scratchWaveSlots;
+    bool pairDispatch = false;
+#if DEEPEP_MEGAMOE_W8A8_DISPATCH_PAIR
+    if constexpr (TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT && sizeof(ActivationType) == 1) {
+        pairDispatch = worldSize_ == 64 && params_.tilingData->bs == 4096 && k_ == 7168 &&
+                       params_.tilingData->hiddenDim == 5120 && params_.tilingData->topK == 8 &&
+                       moeExpertPerRank_ == 8 && shared_ && shared_->mxW2.data &&
+                       params_.workspaceInfo.savedRoutesPtr != nullptr && slots == 0 &&
+                       params_.tilingData->udmaStages == 12 && mGroupsPerWave_ == 7 && blockNum_ == 32 &&
+                       params_.tilingData->maxOutputSize == 32768;
+    }
+#endif
     const auto buffers = InitWaveCombineBuffers<COMBINE_NO_QUANT, false, 2U>(commonConfig_, waveCombineScratch_);
     auto* counters = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady);
     ExpertTokenPosition produced{}, sent{};
@@ -732,6 +743,15 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         // owner's part in bounded turns. Shorter Dispatch turns balance the
         // two-group Combine limit without moving more work to the drain.
         constexpr uint32_t dispatchRows = 16;
+        uint32_t pendingServices = 0;
+        // A credit is one bounded send(false) opportunity, not a completion.
+        // Consume even unsuccessful opportunities; never poll/retry indefinitely.
+        const auto flushServices = [&]() __aicore__ {
+            while (pendingServices != 0) {
+                --pendingServices;
+                if (sentWaves < producedWaves) send(false);
+            }
+        };
         bool more;
         for (uint32_t offset = 0;; offset += dispatchRows) {
             if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
@@ -745,11 +765,21 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                     g_winRankAddr_, tokenDispatchScratch_, range, offset, dispatchRows);
             }
             if (!more) break;
-            if (sentWaves < producedWaves) send(false);
+            if (pairDispatch) {
+                if (sentWaves < producedWaves) ++pendingServices;
+                if ((offset / dispatchRows) % 2U == 1U) flushServices();
+            } else if (sentWaves < producedWaves) {
+                send(false);
+            }
         }
         produced = range.end;
         ++producedWaves;
-        if (sentWaves < producedWaves) send(false);
+        if (pairDispatch) {
+            if (sentWaves < producedWaves) ++pendingServices;
+            flushServices();
+        } else if (sentWaves < producedWaves) {
+            send(false);
+        }
     }
     while (sentWaves < producedWaves) send(true);
     if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);

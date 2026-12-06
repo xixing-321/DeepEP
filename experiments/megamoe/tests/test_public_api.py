@@ -78,6 +78,27 @@ def test_w8a8_training_transport_default(backend, world, udma, stage_override, e
         buffer.destroy()
 
 
+@pytest.mark.parametrize("mma_type,need_grad", [("bf16xbf16", False), ("bf16xbf16", True), ("fp8xfp8", True)])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_launch_barrier_mismatch_rejected_before_shmem(backend, mma_type, need_grad, enabled):
+    backend.ext._get_bench_launch_barrier = Mock(return_value=enabled)
+    backend.ext.bf16_enabled = True
+    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
+
+    def disagree(output, value, **kwargs):
+        error, signature = value
+        assert error is None and signature[-1] is enabled
+        output[:] = [value, (None, (*signature[:-1], not enabled))]
+
+    backend.dist.all_gather_object = disagree
+    with pytest.raises(ValueError, match="configuration: ranks disagree"):
+        api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256,
+                       mma_type=mma_type, need_grad=need_grad, max_recv_tokens=34)
+    backend.ext.bf16_buffer_size.assert_not_called()
+    backend.ext.w8a8_training_buffer_size.assert_not_called()
+
+
 def test_output_and_stats_aliases_rejected_before_launch(backend):
     b = backend.buffer
     y = Tensor(np.zeros((17, 1024)), "bfloat16")
