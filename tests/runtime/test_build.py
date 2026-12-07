@@ -234,6 +234,8 @@ def test_beta_never_silently_enabled(build, value):
 
 @pytest.mark.parametrize("option,value", [
     ("PIPELINED_UNPERMUTE", "yes"), ("INDEPENDENT_SCALE", "2"),
+    ("EP16_B7", "2"), ("EP16_B7_TRANSPORT_MASK", "-2"), ("EP16_B7_TRANSPORT_MASK", "32"),
+    ("EP16_B7_DW1_OWNER_ROTATE", "2"),
     ("DATA_STAGES", "4"), ("SCALE_K_BLOCKS", "3"),
     ("WEIGHT_ORDER", "9"), ("FORWARD_ORDER", "9"), ("WEIGHT_PREFETCH", "yes"), ("PERSISTENT_WGRAD", "-1"),
 ])
@@ -246,9 +248,12 @@ def test_invalid_w8a8_candidate_rejected_before_sdk(build, option, value):
 def test_w8a8_candidate_isolates_native_build_cache(build):
     baseline = {"megamoe": {"w8a8_pipelined_unpermute": "0", "w8a8_tuning": {
         "INDEPENDENT_SCALE": 0, "DATA_STAGES": 2, "SCALE_K_BLOCKS": 2,
-        "WEIGHT_ORDER": 0, "FORWARD_ORDER": 0, "WEIGHT_PREFETCH": 0, "PERSISTENT_WGRAD": 0}}}
+        "WEIGHT_ORDER": 0, "FORWARD_ORDER": 0, "WEIGHT_PREFETCH": 0, "PERSISTENT_WGRAD": 0,
+        "EP16_B7": 0, "EP16_B7_TRANSPORT_MASK": -1, "EP16_B7_DW1_OWNER_ROTATE": 0}}}
     before = build.build_cache_key(baseline)
     for option, value in [("INDEPENDENT_SCALE", 1), ("DATA_STAGES", 3),
+                          ("EP16_B7", 1), ("EP16_B7_TRANSPORT_MASK", 17),
+                          ("EP16_B7_DW1_OWNER_ROTATE", 1),
                           ("SCALE_K_BLOCKS", 16), ("WEIGHT_ORDER", 8), ("FORWARD_ORDER", 4), ("WEIGHT_PREFETCH", 1), ("PERSISTENT_WGRAD", 1)]:
         tuning = {**baseline["megamoe"]["w8a8_tuning"], option: value}
         changed = {"megamoe": {**baseline["megamoe"], "w8a8_tuning": tuning}}
@@ -906,3 +911,54 @@ def test_full_timer_requires_explicit_timer_build(build, value):
 def test_weight_prefetch_requires_independent_credits(build):
     with pytest.raises(RuntimeError, match="WEIGHT_PREFETCH requires INDEPENDENT_SCALE"):
         build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH": "1"})
+
+
+@pytest.mark.parametrize("option,value", [
+    ("EP16_B7_TRANSPORT_MASK", "-1"), ("INDEPENDENT_SCALE", "0"), ("DATA_STAGES", "2"),
+    ("SCALE_K_BLOCKS", "8"), ("WEIGHT_PREFETCH", "0"), ("WEIGHT_ORDER", "1"),
+    ("FORWARD_ORDER", "1"), ("PERSISTENT_WGRAD", "1"), ("PIPELINED_UNPERMUTE", "1"),
+])
+def test_ep16_b7_rejects_partial_or_mixed_policy_before_sdk(build, option, value):
+    prefix = "DEEPEP_MEGAMOE_W8A8_"
+    env = {"DEEPEP_NPU_ARCH": "Ascend950", **{prefix + name: val for name, val in {
+        "EP16_B7": "1", "EP16_B7_TRANSPORT_MASK": "17", "INDEPENDENT_SCALE": "1",
+        "DATA_STAGES": "3", "SCALE_K_BLOCKS": "16", "WEIGHT_PREFETCH": "1",
+    }.items()}, prefix + option: value}
+    with pytest.raises(RuntimeError, match="EP16_B7|WEIGHT_PREFETCH"):
+        build.build_configuration(env)
+
+
+@pytest.mark.parametrize("mask", ["0", "16", "17", "18", "22", "31"])
+def test_ep16_b7_explicit_transport_passes_gate_until_sdk(build, mask):
+    prefix = "DEEPEP_MEGAMOE_W8A8_"
+    env = {"DEEPEP_NPU_ARCH": "Ascend950", **{prefix + name: val for name, val in {
+        "EP16_B7": "1", "EP16_B7_TRANSPORT_MASK": mask, "INDEPENDENT_SCALE": "1",
+        "DATA_STAGES": "3", "SCALE_K_BLOCKS": "16", "WEIGHT_PREFETCH": "1",
+    }.items()}}
+    with pytest.raises(RuntimeError, match="ASCEND_HOME_PATH"):
+        build.build_configuration(env)
+
+
+@pytest.mark.parametrize("option,value", [
+    ("EP16_B7", "0"), ("EP16_B7_TRANSPORT_MASK", "17"), ("EP16_B7_TRANSPORT_MASK", "-1"),
+    ("INDEPENDENT_SCALE", "0"), ("DATA_STAGES", "2"), ("SCALE_K_BLOCKS", "8"),
+    ("WEIGHT_PREFETCH", "0"), ("WEIGHT_ORDER", "1"), ("FORWARD_ORDER", "1"),
+    ("PERSISTENT_WGRAD", "1"), ("PIPELINED_UNPERMUTE", "1"),
+])
+def test_ep16_dw1_owner_rejects_mixed_policy_before_sdk(build, option, value):
+    env = ep16_dw1_owner_environment()
+    env["DEEPEP_MEGAMOE_W8A8_" + option] = value
+    with pytest.raises(RuntimeError, match="EP16_B7|WEIGHT_PREFETCH"):
+        build.build_configuration(env)
+
+
+def ep16_dw1_owner_environment():
+    values = {"EP16_B7": "1", "EP16_B7_TRANSPORT_MASK": "22", "INDEPENDENT_SCALE": "1",
+              "DATA_STAGES": "3", "SCALE_K_BLOCKS": "16", "WEIGHT_PREFETCH": "1",
+              "EP16_B7_DW1_OWNER_ROTATE": "1"}
+    return {"DEEPEP_NPU_ARCH": "Ascend950", **{"DEEPEP_MEGAMOE_W8A8_" + k: v for k, v in values.items()}}
+
+
+def test_ep16_dw1_owner_exact_policy_passes_until_sdk(build):
+    with pytest.raises(RuntimeError, match="ASCEND_HOME_PATH"):
+        build.build_configuration(ep16_dw1_owner_environment())
