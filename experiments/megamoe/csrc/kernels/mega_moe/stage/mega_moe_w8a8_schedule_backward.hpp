@@ -78,7 +78,7 @@ __aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
 {
 #ifdef DEEPEP_MEGAMOE_UDMA
     const uint32_t stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch;
-    return a.shared.w1 && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+    return a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
            a.world <= 128 && (a.udmaStages & stages) == stages;
 #else
     return false;
@@ -1047,7 +1047,7 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
 
 __aicore__ inline void FusedTrain::BackwardPipeline()
 {
-    const bool shared = a.shared.w1 != 0;
+    const bool shared = a.shared.f != 0;
     const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
     const bool replayBeforeDispatch = a.saveMode == kSaveNone && a.replaySourceX;
     const bool startRecomputeEarly = a.saveMode == kSaveNone && !shared && (replayBeforeDispatch || !a.replayRows);

@@ -203,7 +203,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         launch_tiling.udmaStages = udma_stages;
         launch_tiling.w8a8RowMajorWeight = row_major_weight;
         if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
-        if (local.args.w1) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
+        if (local.args.f) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
         auto staging = is_a8w4 ? torch::Tensor{} : AllocateW8ForwardStaging(launch_tiling, x.options());
         mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
                            opt(x_scales), ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2),
@@ -365,9 +365,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);
     }
-    if (local.args.w1) ConfigureSharedWaveRouting(tiling, platform_.ub);
+    if (local.args.f) ConfigureSharedWaveRouting(tiling, platform_.ub);
     if (capture_timer) {
-        const int64_t sharedElements = local.args.w1 ? m * local.args.f : 0;
+        const int64_t sharedElements = local.args.f ? m * local.args.f : 0;
         saved.timer =
             AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements);
     }

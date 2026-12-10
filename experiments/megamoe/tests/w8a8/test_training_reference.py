@@ -143,9 +143,22 @@ def test_shared_mx_adjoint_from_original_operands(monkeypatch, save_gate_up):
         scale = blocks.abs().amax(-1, keepdim=True).clamp_min(0.01) / 7
         return ((blocks / scale).round() * scale).reshape_as(padded)[:, : value.shape[-1]]
 
+    def quant_weight(weight):
+        rows, width = weight.shape
+        blocks = weight.float().reshape(rows // 32, 32, width // 32, 32)
+        scale = blocks.abs().amax(dim=(1, 3), keepdim=True).clamp_min(0.01) / 7
+        return ((blocks / scale).round() * scale).reshape_as(weight)
+
+    def block_quant(weight):
+        scale = torch.zeros(weight.shape[0], weight.shape[1] // 64, 2, dtype=torch.uint8)
+        return quant_weight(weight), scale, None
+
     def mm(a, b):
+        if isinstance(b, tuple):
+            b = b[0]
         return (a @ b.T).bfloat16()
 
+    monkeypatch.setattr(op, "_block_quant", block_quant)
     monkeypatch.setattr(reference, "feature_quant", quant)
     monkeypatch.setattr(reference, "mx_matmul", mm)
     monkeypatch.setattr(op, "_shared_operand", quant)
@@ -157,12 +170,12 @@ def test_shared_mx_adjoint_from_original_operands(monkeypatch, save_gate_up):
     )
     for v in (x, w1, w2):
         v.requires_grad_()
-    gate, up = (reference.SharedMXLinear.apply(x, w) for w in w1[0].chunk(2))
+    gate, up = (reference.SharedMXLinear.apply(x, w, quant_weight) for w in w1[0].chunk(2))
 
     def activate(g, u):
         return torch.nn.functional.silu(g.clamp(max=2.0)) * u.clamp(-2.0, 2.0)
 
-    y = reference.SharedMXLinear.apply(activate(gate.float(), up.float()).bfloat16(), w2[0])
+    y = reference.SharedMXLinear.apply(activate(gate.float(), up.float()).bfloat16(), w2[0], quant_weight)
     expected = torch.autograd.grad(y, (x, w1, w2), dy)
     with torch.no_grad():
         actual = op.shared_expert_backward(x, w1, w2, torch.stack((gate, up)) if save_gate_up else None, dy, activate)
@@ -172,14 +185,17 @@ def test_shared_mx_adjoint_from_original_operands(monkeypatch, save_gate_up):
 
 @pytest.mark.parametrize("route_mode", ["mxfp8", "none"])
 @pytest.mark.parametrize("save_shared", [True, False])
-@pytest.mark.parametrize("framework_backward", [True, False])
+@pytest.mark.parametrize("shared_mode", ["callback", "bf16", "mxfp8", "prepared"])
 @pytest.mark.parametrize("use_prepared", [False, True])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_autograd_shared_save_and_native_replay(
-    monkeypatch, route_mode, save_shared, framework_backward, use_prepared, legacy
+    monkeypatch, route_mode, save_shared, shared_mode, use_prepared, legacy
 ):
     """The backward plan receives source X, forward routes and the matching shared state."""
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    framework_backward = shared_mode == "callback"
+    prepared_shared = None
+    shared_block_inputs = []
     m = 3
     h = f = 64
     x = torch.ones(m, h, dtype=torch.bfloat16, requires_grad=True)
@@ -201,6 +217,8 @@ def test_autograd_shared_save_and_native_replay(
         routes[:, 1] = route_order
         routes[:, 3] = prob.detach().flatten()[route_order].float().view(torch.int32)
         shared[3].fill_(42)
+        if prepared_shared is not None:
+            assert [t.data_ptr() for t in shared[4:]] == [t.data_ptr() for t in prepared_shared.forward]
         out.copy_(source)
         state = SimpleNamespace(
             counts=torch.tensor([m], dtype=torch.int32),
@@ -256,6 +274,15 @@ def test_autograd_shared_save_and_native_replay(
             assert tuple(shared[3].shape) == (2, m, f)
             if save_shared:
                 assert (shared[3] == 42).all()
+            if prepared_shared is not None:
+                dgrad_start = 8 if save_shared else 12
+                if not save_shared:
+                    assert [t.data_ptr() for t in shared[8:10]] == [
+                        t.data_ptr() for t in prepared_shared.forward[:2]
+                    ]
+                assert [t.data_ptr() for t in shared[dgrad_start:dgrad_start + 4]] == [
+                    t.data_ptr() for t in prepared_shared.dgrad
+                ]
             assert shared[4].dtype == shared[5].dtype == dw_dtype
             if destinations:
                 assert shared[4].data_ptr() == destinations[2].data_ptr()
@@ -271,7 +298,54 @@ def test_autograd_shared_save_and_native_replay(
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     stream = SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None))
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: stream), raising=False)
+    if shared_mode == "mxfp8":
+        def block_quant(weight):
+            if weight.ndim == 3:
+                assert not use_prepared
+                return weight, weight, weight
+            rows, width = weight.shape
+            shared_block_inputs.append((rows, width))
+            scale = torch.full((rows, width // 64, 2), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            return weight.to(torch.float8_e4m3fn), scale, None
+
+        monkeypatch.setattr(op, "_block_quant", block_quant)
+    if shared_mode in ("mxfp8", "prepared"):
+        def shared_activation(value):
+            assert value is not sw1 and value is not sw2
+            return value, value
+
+        monkeypatch.setattr(op, "_shared_operand", shared_activation)
+    if shared_mode == "prepared":
+        from deep_ep_experimental.megamoe import prepare_shared_w8a8_weights
+
+        def pair(rows, width):
+            values = torch.arange(rows * width).to(torch.uint8).view(1, rows, width)
+            scale_shape = (1, rows, width // 64, 2)
+            scales = torch.arange(rows * width // 32).to(torch.uint8).view(scale_shape)
+            return values.view(torch.float8_e4m3fn), scales.view(torch.float8_e8m0fnu)
+
+        w1_dgrad = pair(h, 2 * f)
+        prepared_shared = prepare_shared_w8a8_weights(
+            op.PreparedW8A8Weight(pair(2 * f, h), w1_dgrad, stream, None),
+            op.PreparedW8A8Weight(pair(h, f), pair(f, h), stream, None),
+        )
+        values, scales = prepared_shared.dgrad[:2]
+        source_values = w1_dgrad[0][0].view(torch.uint8)
+        source_scales = w1_dgrad[1][0].view(torch.uint8).flatten(1)
+        assert torch.equal(values[:h].view(torch.uint8), source_values[:, :f])
+        assert torch.equal(values[h:].view(torch.uint8), source_values[:, f:])
+        assert torch.equal(scales[:h], source_scales[:, :f // 32])
+        assert torch.equal(scales[h:], source_scales[:, f // 32:])
+
+        sw1, sw2 = (
+            torch.empty((), dtype=torch.float32).expand(w.shape).requires_grad_() for w in (sw1, sw2)
+        )
+
+        def unexpected_weight_quant(_):
+            pytest.fail("prepared shared weights were requantized")
+
+        monkeypatch.setattr(op, "_shared_weight_operand", unexpected_weight_quant)
 
     def start_external(source, w1, w2, z, dy, limit):
         assert source.data_ptr() == x.data_ptr()
@@ -293,7 +367,7 @@ def test_autograd_shared_save_and_native_replay(
         _udma_stages=0,
         dispatch_rebuilder=None,
         save_shared_gate_up=save_shared,
-        shared_precision="bf16",
+        shared_precision="mxfp8" if shared_mode in ("mxfp8", "prepared") else "bf16",
         shared_backward=start_external if framework_backward else None,
         gmm1_save_type=route_mode,
         intermediate_hidden=f,
@@ -308,10 +382,22 @@ def test_autograd_shared_save_and_native_replay(
             return op.PreparedW8A8Weight((forward, forward), (dgrad, dgrad), stream, None)
 
         prepared = tuple(snapshot(w) for w in canonical)
-        monkeypatch.setattr(op, "_block_quant", lambda _: pytest.fail("prepared routed weights were requantized"))
-    y, _ = op.W8A8Function.apply(
-        owner, 0.0, x, ids, p, w1, w2, torch.empty_like(x), sw1, sw2, prepared, dw_dtype, destinations
-    )
+        if shared_mode != "mxfp8":
+            monkeypatch.setattr(op, "_block_quant", lambda _: pytest.fail("prepared routed weights were requantized"))
+    if prepared_shared is not None:
+        owner.hidden, owner.num_experts, owner.num_shared_experts, owner.num_topk = h, 1, 1, 1
+        owner.num_max_tokens_per_rank, owner._device = m, x.device
+        owner._runtime.world_size = 1
+        owner._prepare = lambda _: None
+        owner.shared_forward = None
+        y, _ = op.run(
+            torch.empty_like(x), x, ids, p, w1, w2, owner, None, None, sw1, sw2, prepared,
+            weight_grad_dtype=dw_dtype, weight_grad_out=destinations or None, prepared_shared=prepared_shared,
+        )
+    else:
+        y, _ = op.W8A8Function.apply(
+            owner, 0.0, x, ids, p, w1, w2, torch.empty_like(x), sw1, sw2, prepared, dw_dtype, destinations, None,
+        )
     if use_prepared:
         assert not any(t is w1 or t is w2 for t in y.grad_fn.saved_tensors)
         with torch.no_grad():
@@ -319,6 +405,9 @@ def test_autograd_shared_save_and_native_replay(
             w2.zero_()
     owner.shared_backward = None
     grads = torch.autograd.grad(y, (x, p, w1, w2, sw1, sw2), torch.ones_like(y), allow_unused=True)
+    if shared_mode == "mxfp8":
+        recompute_shapes = [] if save_shared else [(2 * f, h)]
+        assert shared_block_inputs == [(2 * f, h), (h, f), *recompute_shapes, (2 * h, f), (f, h)]
     assert (grads[0] == (2 if framework_backward else 1)).all()
     assert (grads[1] == 1).all()
     if destinations:
