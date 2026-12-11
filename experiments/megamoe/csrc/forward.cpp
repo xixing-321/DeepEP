@@ -4,6 +4,7 @@
 #include "plan.hpp"
 #include "bench_launch_barrier.hpp"
 #include "shared_bf16.hpp"
+#include "w8a8_udma_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +17,7 @@
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/common/mega_moe_peermem.hpp"
 #include "kernels/mega_moe/timer/ascend_timer.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_launch.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
@@ -30,6 +32,11 @@ static torch::Tensor AllocateW8ForwardStaging(const MegaMoeTilingData& t, const 
     if (t.udmaStages & MegaMoeTransport::ForwardDispatch) {
         const int64_t wire = AlignUp(int64_t{2} * t.h, int64_t{512}) + AlignUp(int64_t{4} * t.topK, int64_t{512}) + 512;
         dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * wire;
+        if (MegaMoeTransport::UseSmallRecordDispatchWindow(t)) {
+            const int64_t mxWire = MegaMoeImpl::CalcQuantTokenScaleBytes(t.h, 1, t.topK, true);
+            dispatchScratch = std::max(dispatchScratch,
+                int64_t{t.aicNum} * MegaMoeTransport::kDispatchSmallRecordRows * mxWire);
+        }
     }
 #endif
     auto staging = torch::empty({readyBytes + dispatchScratch}, options.dtype(torch::kUInt8));
@@ -343,7 +350,8 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                      : torch::Tensor{},
         torch::Tensor{}};
     auto tiling = tiling_;
-    tiling.udmaStages = udma_stages;
+    tiling.udmaStages = W8A8TrainingTransport(udma_stages, tiling.h, tiling.epWorldSize,
+                                              tiling.dispatchRanksPerNode, tiling.bf16Dispatch);
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();
