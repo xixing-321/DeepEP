@@ -149,20 +149,36 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
     }
 }
 
-__aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot)
+__aicore__ inline LocalTensor<int32_t> FusedTrain::DpMapSlot(uint32_t slot)
 {
-    const auto dpEv = dpSlot ? EVENT_ID3 : EVENT_ID2;
-    const uint32_t paddedAddr = 135680U + dpSlot * 512U;
-    LocalTensor<int32_t> maps{TPosition::VECIN, 131072, 8 * 8};
-    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168, 32};
-    LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
+    static_assert(kDpMapBase + 2U * kDpMapSlotBytes <= 134144U);
+    return LocalTensor<int32_t>{TPosition::VECIN, kDpMapBase + slot * kDpMapSlotBytes,
+                                kDpMapSlotBytes / sizeof(int32_t)};
+}
+
+__aicore__ inline void FusedTrain::LoadDpMaps(uint32_t start, uint32_t rows, LocalTensor<int32_t> maps)
+{
     GlobalTensor<int32_t> mapSource;
     mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * a.mapStride);
     mapSource.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-    SyncFunc<HardEvent::S_MTE2>();
-    DataCopyPad(maps, mapSource, DataCopyExtParams{1, rows * a.mapStride * 4U, 0, 0, 0},
+    const uint32_t bytes = rows * a.mapStride * sizeof(int32_t);
+    DataCopyPad(maps, mapSource, DataCopyExtParams{1, bytes, 0, 0, 0},
                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-    SyncFunc<HardEvent::MTE2_S>();
+}
+
+__aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums,
+                                             uint32_t dpSlot, bool mapsReady)
+{
+    const auto dpEv = dpSlot ? EVENT_ID3 : EVENT_ID2;
+    const uint32_t paddedAddr = 135680U + dpSlot * 512U;
+    auto maps = DpMapSlot(mapsReady ? dpSlot : 0U);
+    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168, 32};
+    LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
+    if (!mapsReady) {
+        SyncFunc<HardEvent::S_MTE2>();
+        LoadDpMaps(start, rows, maps);
+        SyncFunc<HardEvent::MTE2_S>();
+    }
 
     if (a.topkWeightType) {
         LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};

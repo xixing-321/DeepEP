@@ -305,8 +305,15 @@ private:
     __aicore__ inline void RetireDxPut();
 #endif
     __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, bool drain);
-    __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
-    __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot = 0U);
+    __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers, uint32_t* nextRow = nullptr,
+                                        uint32_t readyRows = UINT32_MAX, uint32_t maxBatches = UINT32_MAX,
+                                        __gm__ int32_t* dxReady = nullptr, int32_t dxColumns = 0);
+    static constexpr uint32_t kDpMapBase = 131072U;
+    static constexpr uint32_t kDpMapSlotBytes = 8U * 8U * sizeof(int32_t);
+    __aicore__ inline LocalTensor<int32_t> DpMapSlot(uint32_t slot);
+    __aicore__ inline void LoadDpMaps(uint32_t start, uint32_t rows, LocalTensor<int32_t> maps);
+    __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot = 0U,
+                                      bool mapsReady = false);
     __aicore__ inline uint32_t RowFlagCount() const
     {
         return a.experts * ((a.capacity + 255) / 256);
@@ -350,7 +357,14 @@ private:
     __aicore__ inline void WaitDhpInput(uint32_t e, uint32_t row, uint32_t rows);
     __aicore__ inline void ComputeEarlyDw2();
     __aicore__ inline void PrepareDExpert(uint32_t e);
-    __aicore__ inline bool SendNextDxRowGroup(uint32_t& expert, uint32_t& sequence, bool wait);
+    struct DpDuringDxDrain {
+        uint32_t nextRow = 0U;
+        uint32_t rows = 0U;
+        uint32_t readyProducers = 0U;
+        uint32_t lastExpert = 0U;
+    };
+    __aicore__ inline bool SendNextDxRowGroup(uint32_t& expert, uint32_t& sequence, bool wait,
+                                              DpDuringDxDrain* dp = nullptr);
     __aicore__ inline void ComputeDBTiles();
     __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
                                                 bool replayPerExpert);

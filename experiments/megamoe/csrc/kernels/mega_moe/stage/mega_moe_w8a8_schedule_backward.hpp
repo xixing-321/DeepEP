@@ -390,7 +390,8 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
     if (backward) flushDx();
 }
 
-__aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t& sequence, bool wait)
+__aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t& sequence, bool wait,
+                                                        DpDuringDxDrain* dp)
 {
     const uint32_t worker = VCore() / 2;
     while (expert < a.experts) {
@@ -407,6 +408,28 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t
             const int32_t columns = (a.hidden + 255) / 256;
             while (ReadGmByPassDCache(counters + 1) < columns) {
                 if (!wait) return false;
+                if (!dp || expert != dp->lastExpert || sequence != 0U || dp->nextRow >= dp->rows) continue;
+                // DZ_DONE for the final expert proves all dP products are available.
+                while (dp->readyProducers < VCores() &&
+                       ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+                           FlagAddress(DZ_DONE, a.experts - 1U, dp->readyProducers))) >= 1) {
+                    ++dp->readyProducers;
+                }
+                if (dp->readyProducers != VCores()) continue;
+                if (ReadGmByPassDCache(counters + 1) >= columns) break;
+#ifdef DEEPEP_MEGAMOE_UDMA
+                RetireDxPut();
+#endif
+                PipeBarrier<PIPE_ALL>();
+                {
+                    // Check the original dX ready flag between unchanged dP batches.
+                    MegaMoeTrainTimerPassiveScope assist(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND,
+                                                         expert, dp->nextRow, 1U, UINT32_MAX,
+                                                         1U, 1U, 0U, 0U, 0x4401);
+                    ComputeDp(worker, GetBlockNum(), &dp->nextRow, dp->rows, UINT32_MAX,
+                              counters + 1, columns);
+                }
+                PipeBarrier<PIPE_ALL>();
             }
             SendDxRows(expert, row + band.start, band.count, wait);
         }
@@ -1091,22 +1114,46 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert);
-        if (OwnsDxCombine()) {
-            while (SendNextDxRowGroup(combineExpert, combineSequence, true)) {
+        const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
+        const bool dxLane = OwnsDxCombine();
+        constexpr uint32_t batch = 8U;
+        const uint32_t workers = GetBlockNum();
+        const uint32_t stride = workers * batch;
+        const bool fitsDpBatch = a.ffn % 256U == 0U && a.ffn <= (65536U - 4096U) / (batch * sizeof(float));
+        // At larger EP the dX lane can carry more remote traffic during this interval.
+        const bool canShareDp = a.world == 32U && splitDxAndDp && replayByExpert && a.hidden <= 4096U &&
+                                !a.dispatchBf16 && fitsDpBatch;
+        const uint32_t total = canShareDp ? Total() : 0U;
+        const bool shareDp = canShareDp && total >= 10U * stride;
+        DpDuringDxDrain dp{};
+        uint32_t headBatches = 0U;
+        if (shareDp) {
+            const uint32_t firstRow = worker * batch;
+            const uint32_t batches = CeilDiv(total - firstRow, stride);
+            headBatches = batches - batches / 4U;
+            dp.nextRow = firstRow + headBatches * stride;
+            dp.rows = total;
+            dp.lastExpert = a.experts - 1U;
+            while (dp.lastExpert != 0U && !Rows(dp.lastExpert)) --dp.lastExpert;
+        }
+        if (dxLane) {
+            while (SendNextDxRowGroup(combineExpert, combineSequence, true, shareDp ? &dp : nullptr)) {
             }
 #ifdef DEEPEP_MEGAMOE_UDMA
             RetireDxPut();
 #endif
         }
-        // Each Vector lane publishes DZ_DONE in expert order. The final
-        // publication proves every dHp tile is available for the existing
-        // reduction, while a different lane can still be sending dX.
-        const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
-        if (!splitDxAndDp || !OwnsDxCombine()) {
+        // Keep the original striped, eight-row batches and their reduction order.
+        if (shareDp && (!dxLane || dp.nextRow < dp.rows)) {
             WaitWorkers(DZ_DONE, a.experts - 1, VCores());
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
-            // The other AIV can reduce and return dP while the sending lane drains dX.
-            ComputeDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores());
+            PipeBarrier<PIPE_ALL>();
+            uint32_t row = dxLane ? dp.nextRow : worker * batch;
+            ComputeDp(worker, workers, &row, total, dxLane ? UINT32_MAX : headBatches);
+        } else if (!shareDp && (!splitDxAndDp || !dxLane)) {
+            WaitWorkers(DZ_DONE, a.experts - 1, VCores());
+            MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
+            ComputeDp(splitDxAndDp ? worker : VCore(), splitDxAndDp ? workers : VCores());
         }
 
         for (uint32_t e = 0; e < a.experts; ++e)
