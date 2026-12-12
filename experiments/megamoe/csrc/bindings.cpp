@@ -20,7 +20,7 @@ PYBIND11_MODULE(_C, module)
         return deepep::megamoe::bench::enabled.exchange(enabled, std::memory_order_relaxed);
     });
 #endif
-    module.attr("api_protocol") = 14;
+    module.attr("api_protocol") = 15;
     module.attr("quantized_enabled") = true;
     module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
@@ -94,7 +94,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("transpose_weight_grad") = false, py::arg("fp32_weight_grad") = true,
-             py::arg("weight_grad_out") = std::vector<torch::Tensor>{});
+             py::arg("weight_grad_out") = std::vector<torch::Tensor>{}, py::arg("token_pitch_rows") = 0);
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
