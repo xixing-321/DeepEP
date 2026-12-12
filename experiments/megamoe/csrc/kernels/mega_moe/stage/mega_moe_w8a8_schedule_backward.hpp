@@ -392,18 +392,34 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         pendCnt = 0;
     };
     const uint32_t firstDxJob = backward ? DxStart(e) : GetBlockIdx();
+    // Combine requires all N tiles of the oldest M group. Avoid waiting for
+    // the last column sweep of a tall expert before sending its first group.
+    const bool rowFirst = backward && e == hotExpert_;
+    bool pendingDy = rowFirst;
+    const uint32_t columns = (a.hidden + 255U) / 256U;
     for (uint32_t job = firstDxJob; job < totalJobs; job += GetBlockNum()) {
         const uint32_t nextJob = job + GetBlockNum();
-        cubeGemm->Run(params, job, 0xffffffffU, 0, 0xffffffffU, false, false, true);
-        if (nextJob < totalJobs) cubeGemm->PrefetchNext(params, nextJob, 0xffffffffU, 0, false, true, true);
+        const uint32_t tileM = rowFirst ? job / columns : 0xffffffffU;
+        const uint32_t tileN = rowFirst ? job % columns : 0U;
+        // Retire all readers before the first write touching the shifted dY.
+        if (pendingDy && tileM >= freeDxTiles_) {
+            WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
+            pendingDy = false;
+        }
+        cubeGemm->Run(params, job, tileM, tileN, 0xffffffffU, false, false, true);
+        if (nextJob < totalJobs) {
+            cubeGemm->PrefetchNext(params, nextJob, rowFirst ? nextJob / columns : 0xffffffffU,
+                                   rowFirst ? nextJob % columns : 0U, false, true, true);
+        }
         if (backward) {
-            pendTiles[pendCnt++] = scheduler.GetBlockCoord(job).m();
+            pendTiles[pendCnt++] = rowFirst ? tileM : scheduler.GetBlockCoord(job).m();
             if (pendCnt >= dxBatch) flushDx();
             continue;
         }
         PublishFlag(G2_SEQUENCE, e, GetBlockIdx(), ++sequence);
     }
     if (backward) flushDx();
+    if (pendingDy) WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
 }
 
 __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t& sequence, bool wait,
@@ -841,20 +857,31 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
             }
         }
     };
+    if (e == hotExpert_) {
+        // dX needs all dZ. Its prefix cannot alias the still-live dY.
+        waitProducers(DZ_DONE, VCores());
+        return;
+    }
     waitProducers(D_WGRAD_READY, GetBlockNum());
     if (WaitDzAtCube(e)) waitProducers(DZ_DONE, VCores());
 }
 
 __aicore__ inline void FusedTrain::ComputeEarlyDw2()
 {
-    // Every Cube observes both the retired dB readers and dq/sd -> dt/sdt
-    // transfers before writing dX. The split path checks the two flags separately.
+    // All dZ producers retire dB reads. For a majority expert only the
+    // overlapping suffix of dX must also wait for the token-axis dY copy.
     // dW2 reads separate dt/sdt: no extra all-Cube retirement fence is needed
     // when this expert's dq/sd band becomes BF16 packedY. Other bands persist.
-    for (uint32_t e = 0; e < a.experts; ++e) {
+    // Normal experts run dW2 then dX in one visit. For the single majority
+    // expert, visit dX first and retire its dW2 on the immediately following
+    // visit. Keep a single call site for both large GEMM bodies.
+    const uint32_t visits = a.experts + uint32_t(hotExpert_ < a.experts);
+    for (uint32_t visit = 0; visit < visits; ++visit) {
+        const uint32_t e = visit - uint32_t(visit > hotExpert_);
         const uint32_t rows = Rows(e);
-        if (rows) {
-            WaitDw2InputsWithDw1(e);
+        const bool finishDw2 = e == hotExpert_ && visit != e;
+        if (rows && !finishDw2) WaitDw2InputsWithDw1(e);
+        if (rows && visit != hotExpert_) {
             const uint32_t k = (rows + 63) / 64 * 64;
             const uint32_t dw2Start = Dw2Start(e);
             const bool partial = e == dw2Donor_ && dw2Job_ != dw2Start;
@@ -880,7 +907,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 }
             }
         }
-        ComputeOutputExpert(true, e);
+        if (!finishDw2) ComputeOutputExpert(true, e);
     }
 }
 
