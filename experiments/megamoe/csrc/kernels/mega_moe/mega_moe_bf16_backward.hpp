@@ -45,6 +45,7 @@
 #include "kernel_tiling/kernel_tiling.h"
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "common/mega_moe_utils.hpp"
+#include "common/mega_moe_p2_dw1_schedule.hpp"
 #include "stage/mega_moe_combine_send.hpp"
 #include "stage/mega_moe_route_bf16.hpp"
 #include "common/mega_moe_bf16_peer_row_view.hpp"
@@ -1051,6 +1052,20 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
     Bf16GMMAddrInfo gmmAddrInfo{};
     uint32_t startBlockIdx = 0;
     BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true> gmm1Params;
+    MegaMoeBF16Impl::P2Dw1Schedule schedule;
+    bool balanceTails = false;
+    if (worldSize_ == 32U && blockNum_ == 32U && expertPerRank_ == 8U && m_ == 4096U &&
+        k_ == 3584U && n_ == 3584U && topK_ == 8U) {
+        // Use the same prefix/count decoding and capacity clamp as the GEMM loop.
+        cumMRows_ = 0;
+        preOffset_ = 0;
+        for (uint32_t e = 0; e < 8; ++e) {
+            const uint32_t rows = UpdateGroupParams(e) ? Get<M_VALUE>(problemShape_) : 0;
+            schedule.Set(e, rows);
+            balanceTails |= schedule.cost[e] != schedule.cost[0];
+            cumMRows_ += rows;
+        }
+    }
     cumMRows_ = 0;
     preOffset_ = 0;
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
@@ -1068,6 +1083,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
         }
         Get<K_VALUE>(problemShape_) = me;
         UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_DW1, expertIdx);
+        if (balanceTails) startBlockIdx = schedule.Offset(expertIdx);
         GMM1DW(gmm1Params, problemShape_, gmmAddrInfo, startBlockIdx, expertIdx);
         cumMRows_ += me;
     }
