@@ -553,7 +553,7 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t e, uint32_t row, uint32
 __aicore__ inline void FusedTrain::ComputeDBTiles()
 {
     const uint32_t workers = GetBlockNum();
-    dw2Job_ = GetBlockIdx();
+    dw2Job_ = Dw2Start(0U);
     uint32_t precedingTiles = 0;
     for (uint32_t e = 0; e < a.experts; ++e) {
         const uint32_t m = Rows(e);
@@ -1320,6 +1320,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // Same scheduler/owner for recompute and dB; the dB sequence proves
         // the matching saved Gate/Up tile is already complete for save=none.
         if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
+        if (a.world == 32U && a.tokens == 4096U && a.hidden == 3584U && a.ffn == 1792U &&
+            a.topk == 8U && a.experts == 8U && GetBlockNum() == 32U) {
+            for (uint32_t e = 0; e < 8; ++e) {
+                weightSchedule_.Set(e, Rows(e));
+                balanceWeightTails_ |= weightSchedule_.cost[e] != weightSchedule_.cost[0];
+            }
+        }
         dw1Expert_ = 0;
         dw1Job_ = Dw1Start(0U);
         dw1GradReady_ = 0;

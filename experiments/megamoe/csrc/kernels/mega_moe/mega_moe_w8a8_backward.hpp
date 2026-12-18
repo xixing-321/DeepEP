@@ -9,6 +9,7 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
+#include "common/mega_moe_p2_weight_schedule.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
 #include "epilogue/block_epilogue_swiglu_w8a8_backward.hpp"
 #include "epilogue/topk_grad_reduce.hpp"
@@ -112,13 +113,17 @@ private:
         }
         return cnt;
     }
+    P2WeightSchedule weightSchedule_;
+    bool balanceWeightTails_ = false;
     __aicore__ inline uint32_t Dw2Start(uint32_t e) const
     {
+        if (balanceWeightTails_ && e < 8U) return RotatedStart(weightSchedule_.Offset(e, false));
         const uint32_t jobs = ((a.hidden + 255U) / 256U) * ((a.ffn + 255U) / 256U);
         return RotatedStart(ActiveExpertsBefore(e) * jobs);
     }
     __aicore__ inline uint32_t Dw1Start(uint32_t e) const
     {
+        if (balanceWeightTails_ && e < 8U) return RotatedStart(weightSchedule_.Offset(e, true));
         const uint32_t jobs = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
         return RotatedStart((GetBlockNum() / 2U) + ActiveExpertsBefore(e) * jobs);
     }
