@@ -317,11 +317,17 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                                         double limit, const std::string& save_gate_up, bool save_dispatched_x,
                                         bool capture_timer, bool fp32_topk, const StreamAllocations& inputs,
                                         const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
-                                        uint32_t udma_stages)
+                                        uint32_t udma_stages, const std::string& activation, double activation_beta2)
 {
     TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(limit) && limit >= 0 &&
                     limit <= std::numeric_limits<float>::max(),
                 "Invalid W8A8 training plan or SwiGLU clamp");
+    // limit is the family-overloaded beta1 slot: SwiGLU dsv4 clamp limit or
+    // SiTU-GLU beta_gate; activation_beta2 is the SiTU beta_up.
+    const auto act = ResolveQuantizedActivation(activation, limit, activation_beta2);
+    const bool swiglu_family =
+        act.act_mode == static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::SWIGLU);
+    const bool situ = !swiglu_family;
     const int64_t m = tiling_.bs, h = tiling_.h, n = tiling_.hiddenDim;
     const int64_t e = tiling_.moeExpertPerRank, k = tiling_.topK, capacity = tiling_.maxOutputSize;
     const auto device = workspace_.device();
@@ -346,8 +352,12 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     if (save_bf16) {
         gate_up = torch::empty({2, capacity, n / 2}, options.dtype(torch::kBFloat16));
     } else if (save_mx) {
-        gate_up = torch::empty({(capacity + 31) / 32 * 32, n + n / 32 + (limit > 0 ? 3 * (n / 16) : 0)},
-                               options.dtype(torch::kUInt8));
+        // The three clip bit-mask planes are SwiGLU-only (dsv4 clamp recovery);
+        // SiTU-GLU softcap needs no gradient masks, so beta_gate > 0 must not
+        // allocate them.
+        gate_up = torch::empty(
+            {(capacity + 31) / 32 * 32, n + n / 32 + (swiglu_family && limit > 0 ? 3 * (n / 16) : 0)},
+            options.dtype(torch::kUInt8));
     }
     W8A8ForwardState saved{
         torch::empty({e}, options.dtype(torch::kInt32)),
@@ -363,8 +373,17 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     tiling.udmaStages = W8A8TrainingTransport(udma_stages);
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveGateUpBf16 = save_bf16;
-    tiling.saveClipMasks = save_mx && limit > 0;
-    tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();
+    tiling.saveClipMasks = save_mx && swiglu_family && limit > 0;
+    tiling.clampLimit = act.clamp_limit;
+    if (!swiglu_family) {
+        // SiTU-GLU: switch the epilogue's actMode dispatch (RunGatedActivationTile
+        // routes to RunSiTUGLU) and carry the softcap betas. SwiGLU keeps the
+        // MakeTiling defaults untouched so its kernel behavior is unchanged.
+        tiling.actMode = act.act_mode;
+        tiling.actSubMode = act.act_sub_mode;
+        tiling.activationAlpha = act.beta_up;
+        tiling.activationBeta = act.beta_gate;
+    }
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& t) { return t.defined() ? static_cast<uint8_t*>(t.data_ptr()) : nullptr; };
     // Saved planes, routes and counts are allocated on this launch stream.
@@ -379,6 +398,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         c10_npu::NPUCachingAllocator::recordStream(workspace_.storage().data_ptr(), stream);
     }
     SharedBF16Launch local(shared, x, limit, inputs, false, false, platform_.block_dim);
+    TORCH_CHECK(!situ || !local.args.f,
+                "SiTU-GLU requires the framework shared path (sym_buffer.shared_forward/shared_backward); "
+                "the fused native shared expert is SwiGLU-only");
     if (save_dispatched_x && dispatch_bf16) {
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);

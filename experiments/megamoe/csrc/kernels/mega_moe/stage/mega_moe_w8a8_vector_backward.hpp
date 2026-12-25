@@ -28,7 +28,8 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     if (compressed) {
         args.gateScaleGmAddr = Addr(a.sqg);
         args.upScaleGmAddr = Addr(a.squ);
-        if (a.limit > 0) {
+        // Clip-mask planes are SwiGLU-only (dsv4 clamp); SiTU-GLU saves none.
+        if (a.actMode == kW8A8ActModeSwiglu && a.limit > 0) {
             args.gateHighGmAddr = Addr(a.gateHigh);
             args.upLowGmAddr = Addr(a.upLow);
             args.upHighGmAddr = Addr(a.upHigh);
@@ -41,7 +42,12 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.packedTopkWeightsGmAddr = Addr(a.packedP);
     args.baseM = 128;
     args.baseN = 256;
-    args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+    // SiTU-GLU keeps the disabled sentinel: no dsv4 clamp and no clip planes,
+    // so the epilogue's swigluLimit-gated branches route to the unlimited path.
+    args.swigluLimit = a.actMode == kW8A8ActModeSwiglu && a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+    args.actMode = a.actMode;
+    args.betaGate = a.betaGate;
+    args.betaUp = a.betaUp;
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
     args.savedGateUpMode = a.saveMode;
     args.topkWeightType = a.topkWeightType;
@@ -215,7 +221,10 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         BwdSwi::Arguments args;
         args.gatePlaneGmAddr = Addr(a.gate);
         args.upPlaneGmAddr = Addr(a.up);
-        args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+        args.swigluLimit = a.actMode == kW8A8ActModeSwiglu && a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+        args.actMode = a.actMode;
+        args.betaGate = a.betaGate;
+        args.betaUp = a.betaUp;
         args.savedGateUpMode = a.saveMode;
         swi.Init(args);
         swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});

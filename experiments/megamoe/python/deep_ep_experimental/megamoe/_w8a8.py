@@ -9,6 +9,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from .api import _extension, _routed_weight_layout
+from ._activation import _resolve_activation
 from ._gate_up import callback_gate_up, finish_shared_forward, shared_buffer, start_shared_forward
 from .validation import (
     collective_check,
@@ -363,7 +364,8 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
     return finish
 
 
-def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, prepared, legacy):
+def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, prepared,
+                    legacy, activation="swiglu", beta2=0.0):
     allocations = _extension()._StreamAllocations()
     if prepared is None:
         if legacy:
@@ -396,16 +398,24 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         shared,
         owner.dispatch_bf16,
         owner._udma_stages,
+        activation,
+        beta2,
     )
     return state, q1, allocations
 
 
-def _saved_gate_up_planes(raw, rows, ffn, limit):
+def _saved_gate_up_planes(raw, rows, ffn, limit, situ=False):
     # Planes are capacity-strided; autograd keeps their active row prefix.
+    # The three clip bit-mask planes are SwiGLU-only (dsv4 clamp recovery):
+    # SiTU-GLU saves data+scale planes only even though beta_gate > 0.
     if raw.dtype == torch.bfloat16:
         return raw[0, :rows], raw[1, :rows]
     capacity = raw.shape[0]
-    widths = (ffn, ffn, ffn // 32, ffn // 32) + ((ffn // 8,) * 3 if limit else ())
+    if situ:
+        mask_widths = ()
+    else:
+        mask_widths = (ffn // 8,) * 3 if limit else ()
+    widths = (ffn, ffn, ffn // 32, ffn // 32) + mask_widths
     pieces = raw.view(-1).split([capacity * width for width in widths])
     gate, up, gs, us, *masks = [plane.view(capacity, width)[:rows] for plane, width in zip(pieces, widths)]
     return (
@@ -504,10 +514,15 @@ class W8A8Function(torch.autograd.Function):
     def forward(
         ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, prepared,
         weight_grad_dtype, weight_grad_out, prepared_shared, backward_weights_provider=None, legacy_weights=None,
+        activation="swiglu", beta2=0.0,
     ):
         ctx.weight_grad_dtype = weight_grad_dtype
         ctx.weight_grad_out = weight_grad_out
         ctx.legacy_weights = _routed_weight_layout(w1, w2)[0] if legacy_weights is None else legacy_weights
+        # Backward rebuilds the plan from these: the activation family and betas
+        # never come from the caller at backward time.
+        ctx.activation = activation
+        ctx.beta2 = beta2
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
         capture = getattr(owner, "_timer_capture", None)
@@ -540,6 +555,8 @@ class W8A8Function(torch.autograd.Function):
             shared,
             prepared,
             ctx.legacy_weights,
+            activation,
+            beta2,
         )
         if finish_forward is not None:
             shared_z = finish_shared_forward(
@@ -629,7 +646,8 @@ class W8A8Function(torch.autograd.Function):
             rows = sum(counts)
             maps = routes[:rows]
             if not ctx.recompute:
-                saved = _saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.limit)
+                saved = _saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.limit,
+                                              ctx.activation != "swiglu")
             token_pair = ()
             if ctx.rebuild_dispatch is not None:
                 padded_rows = sum((n + 63) // 64 * 64 for n in counts)
@@ -714,6 +732,8 @@ class W8A8Function(torch.autograd.Function):
                 weight_grad_out=destinations[:2],
                 # Reuse the host counts above. The GEMM reduction extent is unchanged.
                 token_pitch_rows=0 if token_pair else sum((n + 255) // 256 * 256 for n in counts),
+                activation=ctx.activation,
+                activation_beta2=ctx.beta2,
             )
             if destinations:
                 # The kernel writes the storage outside PyTorch dispatch.
@@ -726,7 +746,8 @@ class W8A8Function(torch.autograd.Function):
             dw1 = dw2 = None
         if shared_destinations:
             dsw1 = dsw2 = None
-        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None, None
+        # Gradients follow the forward signature; activation/beta2 are scalars.
+        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None, None, None, None
 
 
 def validate_inputs(buffer, bs, x, ids, p):
@@ -793,8 +814,14 @@ def validate_shared(buffer, sw1, sw2, match, prepared_shared):
 
 
 def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None, *,
-        weight_grad_dtype=None, weight_grad_out=None, prepared_shared=None, backward_weights_provider=None):
-    limit = training_clamp(activation_clamp)
+        weight_grad_dtype=None, weight_grad_out=None, prepared_shared=None, backward_weights_provider=None,
+        activation="swiglu"):
+    # Same overload contract as the BF16/quantized pipelines: swiglu takes the
+    # dsv4 clamp float, situglu takes a (beta_gate, beta_up) tuple. beta1 is
+    # overloaded by family on the C++ side (swiglu: clamp limit, situ:
+    # beta_gate); beta2 is beta_up (0 = linear up sentinel).
+    activation_name, beta1, beta2 = _resolve_activation(activation, activation_clamp)
+    limit = training_clamp(activation_clamp) if activation_name == "swiglu" else beta1
     bs, h, f = y.shape[0], buffer.hidden, buffer.intermediate_hidden
     runtime = buffer._runtime
     e = buffer.num_experts // runtime.world_size
@@ -861,7 +888,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if gradients:
             y, counts = W8A8Function.apply(
                 buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, prepared, weight_grad_dtype, destinations,
-                prepared_shared, backward_weights_provider, legacy,
+                prepared_shared, backward_weights_provider, legacy, activation_name, beta2,
             )
         else:
             provider = getattr(buffer, "shared_forward", None)
@@ -870,7 +897,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 finish = start_shared_forward(provider, x, sw1, sw2, False, limit)
             shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer, prepared_shared)
             state, _, _ = _launch_forward(
-                buffer, x, ids, p, w1, w2, y, limit, "none", False, False, shared_inputs, prepared, legacy
+                buffer, x, ids, p, w1, w2, y, limit, "none", False, False, shared_inputs, prepared, legacy,
+                activation_name, beta2,
             )
             counts = state.counts
             if finish is not None:

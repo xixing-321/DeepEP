@@ -77,6 +77,54 @@ def _routed_forward_swiglu(gate_up, limit):
     return activate(gate_up, limit).bfloat16()
 
 
+def _resolve_situ_betas(act_betas):
+    """(beta_gate, beta_up) with None/0 selecting the linear up branch."""
+    if act_betas is None:
+        act_betas = (4.0, 25.0)
+    beta_gate, beta_up = (float(betas) if betas is not None else 0.0 for betas in act_betas)
+    if beta_gate <= 0:
+        raise ValueError(f"beta_gate must be positive, got {beta_gate!r}")
+    if beta_up < 0:
+        raise ValueError(f"beta_up must be None/0 (linear up) or positive, got {beta_up!r}")
+    return beta_gate, beta_up
+
+
+def _situ_forward_fp32(gate_up, betas):
+    """FP32-through SiTU-GLU value, mirroring RunSiTUGLU: the route weight is
+    applied by the caller afterwards and only that product is rounded to BF16."""
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    beta_gate, beta_up = betas
+    t1 = torch.tanh(gate / beta_gate)
+    a = beta_gate * t1 * torch.sigmoid(gate)
+    if beta_up > 0:
+        b = beta_up * torch.tanh(up / beta_up)
+    else:
+        b = up
+    return a * b
+
+
+def _situ_backward_fp32(dh, gate_up, betas):
+    """SiTU-GLU gradients. Returns (unrounded FP32 A*B, dgate bf16, dup bf16):
+    the kernel rounds Hp only after route weighting, so the caller keeps the
+    value FP32 for Hp and rounds it separately for the dP operand."""
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    beta_gate, beta_up = betas
+    t1 = torch.tanh(gate / beta_gate)
+    sig = torch.sigmoid(gate)
+    a = beta_gate * t1 * sig
+    dh = dh.float()
+    if beta_up > 0:
+        t2 = torch.tanh(up / beta_up)
+        b = beta_up * t2
+        dup = (dh * a) * (1.0 - t2 * t2)
+    else:
+        b = up
+        dup = dh * a
+    a_prime = (1.0 - t1 * t1) * sig + ((t1 * sig) * (1.0 - sig)) * beta_gate
+    dg = (dh * b) * a_prime
+    return a * b, dg.bfloat16(), dup.bfloat16()
+
+
 def _dual_axis_dp(products):
     """Match Ascend 950 FP32 AR without letting the routed row count select the reduction tree."""
     width = products.size(-1)
@@ -190,13 +238,18 @@ def run_shared_mx_reference(
 @torch.no_grad()
 def run_reference(
     inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=0.0, *, x_wire="bf16",
-    weight_quant=None, weight_grad_dtype=torch.float32,
+    weight_quant=None, weight_grad_dtype=torch.float32, activation="swiglu", act_betas=None,
 ):
     """Return route results and rank-local weight gradients on CPU."""
     if save_mode not in ("bf16", "mxfp8", "none"):
         raise ValueError(f"Unresolved W8A8 save mode: {save_mode}")
     if x_wire not in ("mxfp8", "bf16"):
         raise ValueError("The X communication dtype must be mxfp8 or bf16")
+    situ = activation == "situglu"
+    if situ:
+        if swiglu_limit:
+            raise ValueError("SiTU-GLU does not take a dsv4 swiglu limit")
+        betas = _resolve_situ_betas(act_betas)
     ids, x, dy, p, w1, w2 = (inputs[key] for key in ("ids", "x", "dy", "p", "w1", "w2"))
     # Use the original BF16 inputs for both independent directions.
     if any(t.dtype != torch.bfloat16 for t in (x, dy, w1, w2)):
@@ -219,7 +272,12 @@ def run_reference(
         w1e, w2e = w1[expert].to(device), w2[expert].to(device)
         x_feature, w1_forward = feature_quant(xr), weight_quant(w1e)
         raw = mx_matmul(x_feature, w1_forward)
-        forward_hp = (_routed_forward_swiglu(raw, swiglu_limit).float() * prob.float()).to(raw.dtype)
+        if situ:
+            # RunSiTUGLU parity: FP32 value legs, route weight in FP32, and a
+            # single BF16 rounding of the weighted product before MX quant.
+            forward_hp = (_situ_forward_fp32(raw, betas) * prob.float()).to(raw.dtype)
+        else:
+            forward_hp = (_routed_forward_swiglu(raw, swiglu_limit).float() * prob.float()).to(raw.dtype)
         y = mx_matmul(feature_quant(forward_hp), weight_quant(w2e))
 
         clip_source = None
@@ -233,10 +291,18 @@ def run_reference(
 
         do_feature = feature_quant(do)
         dhp = mx_matmul(do_feature, weight_quant(w2e.T))
-        h, dg, du = _dual_axis_backward(dhp.float() * prob.float(), z, swiglu_limit, clip_source)
-        hp = (h.float() * prob.float()).to(z.dtype)
-        dz = torch.cat((dg, du), dim=-1)
-        dp = _dual_axis_dp(dhp.float() * h.float()).to(p.dtype)
+        if situ:
+            h, dg, du = _situ_backward_fp32(dhp.float() * prob.float(), z, betas)
+            # Hp mirrors the kernel chain: one rounding after route weighting.
+            hp = (h * prob.float()).to(z.dtype)
+            dz = torch.cat((dg, du), dim=-1)
+            # The kernel's dP operand is the unweighted activation rounded to BF16.
+            dp = _dual_axis_dp(dhp.float() * h.bfloat16().float()).to(p.dtype)
+        else:
+            h, dg, du = _dual_axis_backward(dhp.float() * prob.float(), z, swiglu_limit, clip_source)
+            hp = (h.float() * prob.float()).to(z.dtype)
+            dz = torch.cat((dg, du), dim=-1)
+            dp = _dual_axis_dp(dhp.float() * h.float()).to(p.dtype)
         dy_wgrad = decode_feature(do_feature) if x_wire == "mxfp8" else do
         result["dw2"][expert].copy_(
             mx_matmul(token_quant(dy_wgrad), token_quant(hp), output_dtype=weight_grad_dtype).cpu()

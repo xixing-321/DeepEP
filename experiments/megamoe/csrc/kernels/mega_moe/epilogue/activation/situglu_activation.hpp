@@ -203,7 +203,102 @@ __aicore__ inline void RunSiTUGLU(const GatedActivationTileContext<InputType>& c
 }  // namespace Activation
 }  // namespace MegaMoeImpl
 
-#undef MEGA_MOE_SITUGLU_COMPUTE_TANH_TWOPATH
+/*
+ * SiTU-GLU backward legs for the W8A8 training backward epilogue. These are
+ * macros (same mechanism as the twopath tanh above), NOT functions: the legs
+ * must expand in place inside the caller's __VEC_SCOPE__ so register
+ * lifetimes and instruction order stay local. Inlining this sequence across
+ * a __simd_callee__ call boundary inside the W8A8 backward epilogue loops
+ * crashes the bisheng VF instruction selector ("stack smashing detected" in
+ * HiIPU VF DAG->DAG Pattern Instruction Selection on ComputeForwardAux,
+ * 2026-12-26).
+ *
+ * The value sequence mirrors RunSiTUGLU verbatim (twopath tanh + beta/
+ * denominator sigmoid, same default Div modes) so the recomputed H matches
+ * the forward quantization chain bit for bit. The gradient tail adds
+ *   A'(g) = (1 - t1^2) * sig + beta_gate * t1 * sig * (1 - sig)
+ *   B'(u) = 1 - t2^2 (softcap) or 1 (linear up, beta_up == 0 sentinel)
+ *   dUp   = dH * A * B',  dGate = dH * B * A'.
+ *
+ * Caller contract, everything inside one __VEC_SCOPE__:
+ *   - constants: oneReg/c1Reg/c2Reg/betaGateReg are FP32 registers duplicated
+ *     once per tile before the row loop, guarded by the situ runtime flag;
+ *   - scratch: zReg negReg expReg denomReg gateActReg t1Reg t2Reg upActReg
+ *     absReg sqrReg polyReg tmpReg cmpMask, plus sigReg oneMinusSigReg
+ *     aPrimeReg for the GRAD form;
+ *   - softcapUp is a plain bool runtime scalar: true applies the beta_up
+ *     softcap (beta_up > 0), false is the beta_up == 0 linear-up sentinel.
+ *     ⚠️ Deliberately NOT named "linear": in RunSiTUGLU/actSubMode the flag
+ *     "LINEAR" means the softcap is ACTIVE (the naming trap from the W4A8
+ *     port), and this macro uses the plain-English direction instead.
+ *   - invBetaGate/betaUp/invBetaUp are plain float scalars.
+ * The twopath macro must stay defined past this header (no #undef at the
+ * bottom): the backward epilogue expands these macros after the include.
+ */
+#define MEGA_MOE_SITUGLU_BACKWARD_LEGS(softcapUp, actFp, gateFp, upFp, invBetaGate, betaUp, invBetaUp, msk,       \
+                                       oneReg, c1Reg, c2Reg, betaGateReg, zReg, negReg, expReg, denomReg,         \
+                                       gateActReg, t1Reg, t2Reg, upActReg, absReg, sqrReg, polyReg, tmpReg,       \
+                                       cmpMask)                                                                   \
+    do {                                                                                          \
+        AscendC::Reg::Muls(zReg, gateFp, invBetaGate, msk);                                       \
+        MEGA_MOE_SITUGLU_COMPUTE_TANH_TWOPATH(t1Reg, zReg, msk, oneReg, absReg, sqrReg, polyReg,  \
+                                              tmpReg, expReg, c1Reg, c2Reg, cmpMask);             \
+        AscendC::Reg::Muls(negReg, gateFp, -1.0f, msk);                                           \
+        AscendC::Reg::Exp(expReg, negReg, msk);                                                   \
+        AscendC::Reg::Adds(denomReg, expReg, 1.0f, msk);                                          \
+        AscendC::Reg::Div(expReg, betaGateReg, denomReg, msk);                                    \
+        AscendC::Reg::Mul(gateActReg, t1Reg, expReg, msk);                                        \
+        if (softcapUp) {                                                                          \
+            /* B(u) = beta_up * tanh(u / beta_up). */                                             \
+            AscendC::Reg::Muls(zReg, upFp, invBetaUp, msk);                                       \
+            MEGA_MOE_SITUGLU_COMPUTE_TANH_TWOPATH(t2Reg, zReg, msk, oneReg, absReg, sqrReg,       \
+                                                  polyReg, tmpReg, expReg, c1Reg, c2Reg, cmpMask); \
+            AscendC::Reg::Muls(upActReg, t2Reg, betaUp, msk);                                     \
+            AscendC::Reg::Mul(actFp, gateActReg, upActReg, msk);                                  \
+        } else {                                                                                  \
+            /* beta_up == 0 sentinel: raw linear up branch. */                                    \
+            AscendC::Reg::Mul(actFp, gateActReg, upFp, msk);                                      \
+        }                                                                                         \
+    } while (0)
+
+#define MEGA_MOE_SITUGLU_BACKWARD_GRAD(softcapUp, actFp, dUpFp, dGateFp, dHFp, gateFp, upFp, betaGate,          \
+                                       invBetaGate, betaUp, invBetaUp, msk, oneReg, c1Reg, c2Reg, betaGateReg,  \
+                                       zReg, negReg, expReg, denomReg, gateActReg, t1Reg, t2Reg, upActReg,      \
+                                       absReg, sqrReg, polyReg, tmpReg, cmpMask, sigReg, oneMinusSigReg,        \
+                                       aPrimeReg)                                                               \
+    do {                                                                                        \
+        MEGA_MOE_SITUGLU_BACKWARD_LEGS(softcapUp, actFp, gateFp, upFp, invBetaGate, betaUp,     \
+                                       invBetaUp, msk, oneReg, c1Reg, c2Reg, betaGateReg, zReg, negReg,        \
+                                       expReg, denomReg, gateActReg, t1Reg, t2Reg, upActReg, absReg, sqrReg,   \
+                                       polyReg, tmpReg, cmpMask);                                              \
+        if (softcapUp) {                                                                        \
+            /* dUp = dH * A * (1 - t2^2). */                                                    \
+            AscendC::Reg::Mul(dUpFp, dHFp, gateActReg, msk);                                    \
+            AscendC::Reg::Mul(sqrReg, t2Reg, t2Reg, msk);                                       \
+            AscendC::Reg::Muls(sqrReg, sqrReg, -1.0f, msk);                                     \
+            AscendC::Reg::Adds(sqrReg, sqrReg, 1.0f, msk);                                      \
+            AscendC::Reg::Mul(dUpFp, dUpFp, sqrReg, msk);                                       \
+        } else {                                                                                \
+            AscendC::Reg::Mul(dUpFp, dHFp, gateActReg, msk);                                    \
+        }                                                                                       \
+        AscendC::Reg::Div(sigReg, oneReg, denomReg, msk);                                       \
+        AscendC::Reg::Muls(oneMinusSigReg, sigReg, -1.0f, msk);                                 \
+        AscendC::Reg::Adds(oneMinusSigReg, oneMinusSigReg, 1.0f, msk);                          \
+        AscendC::Reg::Mul(sqrReg, t1Reg, t1Reg, msk);                                           \
+        AscendC::Reg::Muls(sqrReg, sqrReg, -1.0f, msk);                                         \
+        AscendC::Reg::Adds(sqrReg, sqrReg, 1.0f, msk);                                          \
+        AscendC::Reg::Mul(aPrimeReg, sqrReg, sigReg, msk);                                      \
+        AscendC::Reg::Mul(tmpReg, t1Reg, sigReg, msk);                                          \
+        AscendC::Reg::Mul(tmpReg, tmpReg, oneMinusSigReg, msk);                                 \
+        AscendC::Reg::Muls(tmpReg, tmpReg, betaGate, msk);                                      \
+        AscendC::Reg::Add(aPrimeReg, aPrimeReg, tmpReg, msk);                                   \
+        if (softcapUp) {                                                                        \
+            AscendC::Reg::Mul(dGateFp, dHFp, upActReg, msk);                                    \
+        } else {                                                                                \
+            AscendC::Reg::Mul(dGateFp, dHFp, upFp, msk);                                        \
+        }                                                                                       \
+        AscendC::Reg::Mul(dGateFp, dGateFp, aPrimeReg, msk);                                    \
+    } while (0)
 
 #endif  // defined(__DAV_C310__)
 #endif  // MEGA_MOE_ARCH35_SITUGLU_ACTIVATION_H

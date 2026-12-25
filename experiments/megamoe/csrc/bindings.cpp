@@ -72,7 +72,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
              py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
-             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default)
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
+             py::arg("activation") = "swiglu", py::arg("activation_beta2") = 0.0)
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
@@ -100,7 +101,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("transpose_weight_grad") = false, py::arg("fp32_weight_grad") = true,
-             py::arg("weight_grad_out") = std::vector<torch::Tensor>{}, py::arg("token_pitch_rows") = 0);
+             py::arg("weight_grad_out") = std::vector<torch::Tensor>{}, py::arg("token_pitch_rows") = 0,
+             py::arg("activation") = "swiglu", py::arg("activation_beta2") = 0.0);
 #endif
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),

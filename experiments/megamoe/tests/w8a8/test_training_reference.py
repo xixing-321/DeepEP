@@ -242,8 +242,10 @@ def test_autograd_shared_save_and_native_replay(
         w1, w2 = (w.detach().transpose(-1, -2).contiguous().requires_grad_() for w in canonical)
     allocations = SimpleNamespace(remember=lambda tensors: None)
 
-    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared, is_legacy):
+    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared,
+               is_legacy, activation="swiglu", beta2=0.0):
         assert is_legacy == legacy
+        assert activation == "swiglu" and beta2 == 0.0
         assert save_z == route_mode and not save_dispatch
         routes = torch.zeros(m, 8, dtype=torch.int32)
         routes[:, 1] = route_order
@@ -283,9 +285,12 @@ def test_autograd_shared_save_and_native_replay(
         fp32_weight_grad,
         weight_grad_out,
         token_pitch_rows,
+        activation="swiglu",
+        activation_beta2=0.0,
     ):
         # Both dW output layouts use the internal 256-row scratch pitch.
         assert token_pitch_rows == 256
+        assert activation == "swiglu" and activation_beta2 == 0.0
         assert fp32_weight_grad == (dw_dtype == torch.float32)
         assert tuple(w.data_ptr() for w in weight_grad_out) == tuple(w.data_ptr() for w in destinations[:2])
         assert transpose_weight_grad == legacy
@@ -492,9 +497,11 @@ def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype,
     )
     observed = []
 
-    def backward(dy, _packed_p, *args, fp32_weight_grad, weight_grad_out, token_pitch_rows):
+    def backward(dy, _packed_p, *args, fp32_weight_grad, weight_grad_out, token_pitch_rows,
+                 activation="swiglu", activation_beta2=0.0):
         # One 256-byte pitch per nonempty expert, even with an empty middle expert.
         assert token_pitch_rows == (256 if experts == 1 else 512)
+        assert activation == "swiglu" and activation_beta2 == 0.0
         observed.append(fp32_weight_grad)
         native_dtype = torch.float32 if fp32_weight_grad else torch.bfloat16
         assert all(actual is expected for actual, expected in zip(weight_grad_out, destinations or (), strict=True))

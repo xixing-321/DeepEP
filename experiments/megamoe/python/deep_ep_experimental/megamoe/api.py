@@ -1014,6 +1014,7 @@ def mega_moe(
     shared_l2_weights=None,
     out=None,
     timer=None,
+    activation="swiglu",
     activation_clamp=None,
     weight_grad_dtype=None,
     weight_grad_out=None,
@@ -1024,6 +1025,8 @@ def mega_moe(
     FP8 is copied into the original communication record, never dequantized/requantized.
     Routed work uses the prefill scheduler; W4 shared strategy switches at B=256.
     With an FP8xFP8 training buffer, x and the original weights are BF16.
+    activation="situglu" (W8A8 training) takes activation_clamp as a
+    (beta_gate, beta_up) softcap tuple, mirroring fp8_fp4_mega_moe.
     The weight gradient options follow fp8_fp4_mega_moe.
     """
     return _run(
@@ -1037,6 +1040,7 @@ def mega_moe(
         shared_l2_weights=shared_l2_weights,
         out=out,
         timer=timer,
+        activation=activation,
         activation_clamp=activation_clamp,
         weight_grad_dtype=weight_grad_dtype,
         weight_grad_out=weight_grad_out,
@@ -1056,6 +1060,7 @@ def _run(
     out=None,
     timer=None,
     cumulative_stats=None,
+    activation="swiglu",
     activation_clamp=None,
     weight_grad_dtype=None,
     weight_grad_out=None,
@@ -1085,7 +1090,12 @@ def _run(
             shared_l2_weights,
             weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out,
+            activation=activation,
         )
+    if activation != "swiglu":
+        # Never let the quantized inference path silently compute SwiGLU for
+        # an activation family its host wiring does not carry.
+        raise NotImplementedError("Quantized inference supports SwiGLU only")
     if weight_grad_dtype is not None or weight_grad_out is not None:
         raise ValueError("weight_grad_dtype and weight_grad_out require W8A8 training mode")
     if activation_clamp is not None:
@@ -1287,7 +1297,7 @@ def fp8_fp4_mega_moe(
     cumulative_local_expert_recv_stats: Tensor | None = None,
     recipe: tuple[int, int, int] = (1, 1, 32),
     activation: str = "swiglu",
-    activation_clamp: float | None = None,
+    activation_clamp: float | tuple[float, float] | None = None,
     fast_math: bool = True,
     *,
     x: Tensor | None = None,
@@ -1330,8 +1340,22 @@ def fp8_fp4_mega_moe(
     follows its data. With prepared_shared_weights, the shared master slots
     support both layouts as well. Each dW follows its own master slot.
     Inference scales stay in [E,N,ceil(K/64),2] order for both layouts.
+    activation="situglu" (W8A8 training only) repurposes activation_clamp as a
+    (beta_gate, beta_up) softcap tuple: A(g) = beta_gate*tanh(g/beta_gate)*sigmoid(g),
+    B(u) = beta_up*tanh(u/beta_up) with beta_up None/0 selecting the linear up
+    branch, y = A(g)*B(u). None defaults to Kimi K3's (4.0, 25.0). All ranks
+    must call with the same activation family and betas. SiTU-GLU has no dsv4
+    clamp and saves no clip bit-masks, and the fused native shared expert stays
+    SwiGLU-only (use the framework shared path).
     """
-    if recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
+    # SiTU-GLU rides the W8A8 training path only; every other combination
+    # keeps the original beta-scope error.
+    w8a8_situ = (
+        activation == "situglu"
+        and isinstance(sym_buffer, SymmBuffer)
+        and sym_buffer._w8a8_training
+    )
+    if recipe != (1, 1, 32) or (activation != "swiglu" and not w8a8_situ) or fast_math is not True:
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math")
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
@@ -1365,6 +1389,7 @@ def fp8_fp4_mega_moe(
             weight_grad_out=weight_grad_out,
             prepared_shared=prepared_shared_weights,
             backward_weights_provider=backward_weights_provider,
+            activation=activation,
         )
         return
     if backward_weights_provider is not None:
@@ -1389,6 +1414,7 @@ def fp8_fp4_mega_moe(
         out=y,
         timer=timer,
         cumulative_stats=cumulative_local_expert_recv_stats,
+        activation=activation,
         activation_clamp=activation_clamp,
     )
 

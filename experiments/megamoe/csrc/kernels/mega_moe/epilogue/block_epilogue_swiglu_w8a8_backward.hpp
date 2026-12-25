@@ -22,6 +22,7 @@
 #include "tla/layout.hpp"
 #include "common/mega_moe_utils.hpp"
 #include "common/mega_moe_w8a8_saved_layout.hpp"
+#include "activation/situglu_activation.hpp"
 
 namespace MegaMoeTrainW8A8Vec {
 
@@ -29,6 +30,7 @@ using AscendC::SyncFunc;
 using MegaMoeImpl::Get;
 using MegaMoeTrainW8A8::BACKWARD_DP_PARTIAL_TILE_N;
 using MegaMoeTrainW8A8::kMegaMoeSwigluLimitDisabled;
+using MegaMoeTrainW8A8::kW8A8ActModeSitu;
 using MegaMoeTrainW8A8::SWIGLU_N_HALF;
 
 static constexpr AscendC::Reg::DivSpecificMode kBackwardDivMode = {AscendC::Reg::MaskMergeMode::ZEROING, true};
@@ -117,7 +119,15 @@ public:
         uint32_t baseM{0};
         uint32_t baseN{0};
         // dsv4 swiglu_limit clamp; kMegaMoeSwigluLimitDisabled disables it.
+        // SiTU-GLU always receives the disabled sentinel: softcap replaces
+        // the clamp and the saved clip-mask planes do not exist, so every
+        // swigluLimit-gated branch routes to the unlimited path.
         float swigluLimit{kMegaMoeSwigluLimitDisabled};
+        // Activation-family protocol value (kW8A8ActModeSwiglu/Situ) plus the
+        // SiTU softcap betas, unused for SwiGLU.
+        uint8_t actMode{MegaMoeTrainW8A8::kW8A8ActModeSwiglu};
+        float betaGate{0.0F};
+        float betaUp{0.0F};
         uint32_t savedGateUpMode{MegaMoeTrainW8A8::kSaveNone};
         uint32_t topkWeightType{0};
         bool aggressivePipe{true};
@@ -680,6 +690,12 @@ private:
         constexpr uint16_t lanes = 256U / sizeof(float);
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
+        const bool situ = params_.actMode == kW8A8ActModeSitu;
+        const float betaGate = params_.betaGate;
+        const float betaUp = params_.betaUp;
+        const bool softcapUp = betaUp > 0.0F;
+        const float invBetaGate = 1.0F / betaGate;
+        const float invBetaUp = 1.0F / betaUp;
         auto* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         auto* gate = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         auto* up = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
@@ -690,6 +706,19 @@ private:
 
         __VEC_SCOPE__
         {
+            // SiTU-GLU scratch: constants duplicated once per tile; the legs
+            // expand in-place via macro (a function call here crashes the
+            // bisheng VF instruction selector, see situglu_activation.hpp).
+            AscendC::Reg::RegTensor<float> situOne, situC1, situC2, situBetaGate, situZ, situNeg, situExp, situDenom,
+                situGateAct, situT1, situT2, situUpAct, situAbs, situSqr, situPoly, situTmp;
+            AscendC::Reg::MaskReg situCmp;
+            if (situ) {
+                auto allConst = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
+                AscendC::Reg::Duplicate(situOne, 1.0F, allConst);
+                AscendC::Reg::Duplicate(situC1, -0.333327681F, allConst);
+                AscendC::Reg::Duplicate(situC2, 0.133152977F, allConst);
+                AscendC::Reg::Duplicate(situBetaGate, betaGate, allConst);
+            }
             for (uint16_t row = 0; row < mSize; ++row) {
                 auto all = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
                 AscendC::Reg::RegTensor<float> pFp, limitFp, negLimitFp;
@@ -722,15 +751,32 @@ private:
                         AscendC::Reg::Max(upFp, upFp, negLimitFp, mask);
                         AscendC::Reg::Min(upFp, upFp, limitFp, mask);
                     }
-                    AscendC::Reg::Muls(neg, gateFp, -1.0F, mask);
-                    AscendC::Reg::Exp(exp, neg, mask);
-                    AscendC::Reg::Adds(denom, exp, 1.0F, mask);
-                    AscendC::Reg::Div(silu, gateFp, denom, mask);
-                    AscendC::Reg::Mul(hFp, silu, upFp, mask);
+                    if (situ) {
+                        // A(g)*B(u) with the RunSiTUGLU-parity legs; beta_up > 0
+                        // selects the softcap up branch.
+                        MEGA_MOE_SITUGLU_BACKWARD_LEGS(softcapUp, hFp, gateFp, upFp, invBetaGate, betaUp, invBetaUp,
+                                                       mask, situOne, situC1, situC2, situBetaGate, situZ, situNeg,
+                                                       situExp, situDenom, situGateAct, situT1, situT2, situUpAct,
+                                                       situAbs, situSqr, situPoly, situTmp, situCmp);
+                    } else {
+                        AscendC::Reg::Muls(neg, gateFp, -1.0F, mask);
+                        AscendC::Reg::Exp(exp, neg, mask);
+                        AscendC::Reg::Adds(denom, exp, 1.0F, mask);
+                        AscendC::Reg::Div(silu, gateFp, denom, mask);
+                        AscendC::Reg::Mul(hFp, silu, upFp, mask);
+                    }
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-                    // Match CANN SwigluGroupQuantWithDualAxis: round H to BF16 before dP and route weighting.
-                    AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hFp, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(hFp, hpBf, mask);
+                    // Match CANN SwigluGroupQuantWithDualAxis: swiglu rounds H to
+                    // BF16 before dP and route weighting. SiTU-GLU mirrors
+                    // RunSiTUGLU's single rounding instead, so only the unweighted
+                    // dP operand rounds here; Hp rounds after route weighting.
+                    if constexpr (ForDp) {
+                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hFp, mask);
+                        AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(hFp, hpBf, mask);
+                    } else if (!situ) {
+                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hFp, mask);
+                        AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(hFp, hpBf, mask);
+                    }
 #endif
                     if constexpr (ForDp) {
                         AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(dHpBf,
@@ -765,8 +811,27 @@ private:
         auto* weights32 = (__ubuf__ float*)packedWeightFp32Ub_.GetPhyAddr();
         auto* products = (__ubuf__ float*)mxDecoded_.GetPhyAddr() + dpOffset;
         const float limit = params_.swigluLimit;
+        const bool situ = params_.actMode == kW8A8ActModeSitu;
+        const float betaGate = params_.betaGate;
+        const float betaUp = params_.betaUp;
+        const bool softcapUp = betaUp > 0.0F;
+        const float invBetaGate = 1.0F / betaGate;
+        const float invBetaUp = 1.0F / betaUp;
         __VEC_SCOPE__
         {
+            // SiTU-GLU scratch: constants duplicated once per tile; the legs
+            // expand in-place via macro (see situglu_activation.hpp).
+            AscendC::Reg::RegTensor<float> situOne, situC1, situC2, situBetaGate, situZ, situNeg, situExp, situDenom,
+                situGateAct, situT1, situT2, situUpAct, situAbs, situSqr, situPoly, situTmp, situSig, situOneMinusSig,
+                situAPrime;
+            AscendC::Reg::MaskReg situCmp;
+            if (situ) {
+                auto allConst = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
+                AscendC::Reg::Duplicate(situOne, 1.0F, allConst);
+                AscendC::Reg::Duplicate(situC1, -0.333327681F, allConst);
+                AscendC::Reg::Duplicate(situC2, 0.133152977F, allConst);
+                AscendC::Reg::Duplicate(situBetaGate, betaGate, allConst);
+            }
             for (uint16_t row = 0; row < mSize; ++row) {
                 auto pMask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
                 AscendC::Reg::RegTensor<float> pFp;
@@ -795,6 +860,7 @@ private:
                     AscendC::Reg::RegTensor<float> dUpFp, dGateFp;
                     AscendC::Reg::RegTensor<float> gateC, upC;
                     AscendC::Reg::RegTensor<bfloat16_t> dUpOut, dGateOut;
+                    AscendC::Reg::RegTensor<float> situH;
                     // sigmoid(gate) = 1 / (1 + exp(-gate)).  Reg::Div only
                     // takes tensor operands, so materialize a constant 1.
                     AscendC::Reg::Duplicate(oneFp, kOne, mask);
@@ -815,47 +881,81 @@ private:
                         gateC = gateFp;
                         upC = upFp;
                     }
-                    // Use the same sigmoid and fused FP32 SiLU derivative.
-                    AscendC::Reg::Muls(neg, gateC, -kOne, mask);
-                    AscendC::Reg::Exp(exp, neg, mask);
-                    AscendC::Reg::Adds(denom, exp, kOne, mask);
-                    AscendC::Reg::Div(sig, oneFp, denom, mask);
-                    if constexpr (ComputeHp) {
-                        AscendC::Reg::RegTensor<float> h, hp;
-                        AscendC::Reg::RegTensor<bfloat16_t> hBf, result;
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-                        // Match CANN SwigluGroupQuantWithDualAxis: silu = gate / (1 + exp(-gate)).
-                        AscendC::Reg::Div(silu, gateC, denom, mask);
-#else
-                        AscendC::Reg::Mul(silu, gateC, sig, mask);
-#endif
-                        AscendC::Reg::Mul(h, silu, upC, mask);
-                        // Match CANN SwigluGroupQuantWithDualAxis: round H to BF16 before dP and route weighting.
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hBf, h, mask);
-                        AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(h, hBf, mask);
-                        if constexpr (EmitDp) {
-                            AscendC::Reg::RegTensor<float> product;
-                            AscendC::Reg::Mul(product, dHpRaw, h, mask);
-                            AscendC::Reg::DataCopy(products + uint32_t(row) * nSize + column, product, mask);
+                    if (situ) {
+                        // SiTU-GLU: RunSiTUGLU-parity value legs + gradient tail.
+                        // Softcap replaces the dsv4 clamp, so this path never
+                        // carries clip predicates (situ callers pass Clip=false).
+                        MEGA_MOE_SITUGLU_BACKWARD_GRAD(softcapUp, situH, dUpFp, dGateFp, dHFp, gateFp, upFp, betaGate,
+                                                       invBetaGate, betaUp, invBetaUp, mask, situOne, situC1, situC2,
+                                                       situBetaGate, situZ, situNeg, situExp, situDenom, situGateAct,
+                                                       situT1, situT2, situUpAct, situAbs, situSqr, situPoly, situTmp,
+                                                       situCmp, situSig, situOneMinusSig, situAPrime);
+                        if constexpr (ComputeHp) {
+                            AscendC::Reg::RegTensor<float> hp;
+                            AscendC::Reg::RegTensor<bfloat16_t> result;
+                            if constexpr (EmitDp) {
+                                // dP consumes the unweighted activation rounded to
+                                // BF16. Round into temporaries: situH itself must
+                                // stay the FP32 value, otherwise the Hp chain below
+                                // double-rounds and diverges from ComputeForwardAux
+                                // (and from the forward's GMM2 operand).
+                                AscendC::Reg::RegTensor<bfloat16_t> hBf;
+                                AscendC::Reg::RegTensor<float> hRounded;
+                                AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hBf, situH, mask);
+                                AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(hRounded, hBf, mask);
+                                AscendC::Reg::RegTensor<float> product;
+                                AscendC::Reg::Mul(product, dHpRaw, hRounded, mask);
+                                AscendC::Reg::DataCopy(products + uint32_t(row) * nSize + column, product, mask);
+                            }
+                            // Hp mirrors the forward SiTU chain: one rounding after route weighting.
+                            AscendC::Reg::Mul(hp, situH, pFp, mask);
+                            AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(result, hp, mask);
+                            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
+                                up + offset, result, mask);
                         }
-                        AscendC::Reg::Mul(hp, h, pFp, mask);
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(result, hp, mask);
-                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(up + offset, result,
-                                                                                                   mask);
-                    }
-                    // Match CANN SwigluBackwardGroupQuantWithDualAxis: dUp = (dH * gate) * sig.
-                    AscendC::Reg::Mul(dUpFp, dHFp, gateC, mask);
-                    AscendC::Reg::Mul(dUpFp, dUpFp, sig, mask);
+                    } else {
+                        // Use the same sigmoid and fused FP32 SiLU derivative.
+                        AscendC::Reg::Muls(neg, gateC, -kOne, mask);
+                        AscendC::Reg::Exp(exp, neg, mask);
+                        AscendC::Reg::Adds(denom, exp, kOne, mask);
+                        AscendC::Reg::Div(sig, oneFp, denom, mask);
+                        if constexpr (ComputeHp) {
+                            AscendC::Reg::RegTensor<float> h, hp;
+                            AscendC::Reg::RegTensor<bfloat16_t> hBf, result;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                            // Match CANN SwigluGroupQuantWithDualAxis: silu = gate / (1 + exp(-gate)).
+                            AscendC::Reg::Div(silu, gateC, denom, mask);
+#else
+                            AscendC::Reg::Mul(silu, gateC, sig, mask);
+#endif
+                            AscendC::Reg::Mul(h, silu, upC, mask);
+                            // Match CANN SwigluGroupQuantWithDualAxis: round H to BF16 before dP and route weighting.
+                            AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hBf, h, mask);
+                            AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(h, hBf, mask);
+                            if constexpr (EmitDp) {
+                                AscendC::Reg::RegTensor<float> product;
+                                AscendC::Reg::Mul(product, dHpRaw, h, mask);
+                                AscendC::Reg::DataCopy(products + uint32_t(row) * nSize + column, product, mask);
+                            }
+                            AscendC::Reg::Mul(hp, h, pFp, mask);
+                            AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(result, hp, mask);
+                            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
+                                up + offset, result, mask);
+                        }
+                        // Match CANN SwigluBackwardGroupQuantWithDualAxis: dUp = (dH * gate) * sig.
+                        AscendC::Reg::Mul(dUpFp, dHFp, gateC, mask);
+                        AscendC::Reg::Mul(dUpFp, dUpFp, sig, mask);
 
-                    // Match CANN SwigluBackwardGroupQuantWithDualAxis:
-                    // dGate = (((1 - sig) * gate + 1) * sig * up) * dH.
-                    AscendC::Reg::Muls(oneMinusS, sig, -kOne, mask);
-                    AscendC::Reg::Adds(oneMinusS, oneMinusS, kOne, mask);
-                    AscendC::Reg::Mul(inner, oneMinusS, gateC, mask);
-                    AscendC::Reg::Adds(inner, inner, kOne, mask);
-                    AscendC::Reg::Mul(term, inner, sig, mask);
-                    AscendC::Reg::Mul(term, term, upC, mask);
-                    AscendC::Reg::Mul(dGateFp, term, dHFp, mask);
+                        // Match CANN SwigluBackwardGroupQuantWithDualAxis:
+                        // dGate = (((1 - sig) * gate + 1) * sig * up) * dH.
+                        AscendC::Reg::Muls(oneMinusS, sig, -kOne, mask);
+                        AscendC::Reg::Adds(oneMinusS, oneMinusS, kOne, mask);
+                        AscendC::Reg::Mul(inner, oneMinusS, gateC, mask);
+                        AscendC::Reg::Adds(inner, inner, kOne, mask);
+                        AscendC::Reg::Mul(term, inner, sig, mask);
+                        AscendC::Reg::Mul(term, term, upC, mask);
+                        AscendC::Reg::Mul(dGateFp, term, dHFp, mask);
+                    }
 
                     if constexpr (RawGateUp) {
                         // Test the pre-clamp values before reusing their UB tiles.
@@ -915,6 +1015,12 @@ private:
         // skip them (and the range indicators) entirely so the unlimited
         // path pays nothing extra.
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
+        const bool situ = params_.actMode == kW8A8ActModeSitu;
+        const float betaGate = params_.betaGate;
+        const float betaUp = params_.betaUp;
+        const bool softcapUp = betaUp > 0.0F;
+        const float invBetaGate = 1.0F / betaGate;
+        const float invBetaUp = 1.0F / betaUp;
         __ubuf__ bfloat16_t* dH = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         __ubuf__ bfloat16_t* gate = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         __ubuf__ bfloat16_t* up = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
@@ -925,6 +1031,19 @@ private:
 
         __VEC_SCOPE__
         {
+            // SiTU-GLU scratch: constants duplicated once per tile; the legs
+            // expand in-place via macro (see situglu_activation.hpp).
+            AscendC::Reg::RegTensor<float> situOne, situC1, situC2, situBetaGate, situZ, situNeg, situExp, situDenom,
+                situGateAct, situT1, situT2, situUpAct, situAbs, situSqr, situPoly, situTmp, situSig, situOneMinusSig,
+                situAPrime;
+            AscendC::Reg::MaskReg situCmp;
+            if (situ) {
+                auto allConst = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
+                AscendC::Reg::Duplicate(situOne, 1.0F, allConst);
+                AscendC::Reg::Duplicate(situC1, -0.333327681F, allConst);
+                AscendC::Reg::Duplicate(situC2, 0.133152977F, allConst);
+                AscendC::Reg::Duplicate(situBetaGate, betaGate, allConst);
+            }
             for (uint16_t row = 0; row < mSize; ++row) {
                 AscendC::Reg::RegTensor<float> pFp;
                 if (params_.topkWeightType) {
@@ -976,6 +1095,7 @@ private:
                         AscendC::Reg::RegTensor<float> gateC, upC, gateInd, upInd;
                         AscendC::Reg::RegTensor<float> limitReg, negLimitReg;
                         AscendC::Reg::RegTensor<bfloat16_t> dUpOut, dGateOut;
+                        AscendC::Reg::RegTensor<float> situH;
                         // sigmoid(gate) = 1 / (1 + exp(-gate)).  Reg::Div only
                         // takes tensor operands, so materialize a constant 1.
                         AscendC::Reg::Duplicate(oneFp, kOne, mask);
@@ -1012,41 +1132,62 @@ private:
                             gateC = gateFp;
                             upC = upFp;
                         }
-                        // sigmoid / silu / silu' use the CLAMPED gate.
-                        AscendC::Reg::Muls(neg, gateC, -kOne, mask);
-                        AscendC::Reg::Exp(exp, neg, mask);
-                        AscendC::Reg::Adds(denom, exp, kOne, mask);
-                        AscendC::Reg::Div(sig, oneFp, denom, mask);
-                        if constexpr (ComputeHp) {
-                            AscendC::Reg::RegTensor<float> hp;
-                            AscendC::Reg::RegTensor<bfloat16_t> hpBf;
-                            AscendC::Reg::Mul(silu, gateC, sig, mask);
-                            AscendC::Reg::Mul(hp, silu, upC, mask);
-                            // Match CANN SwigluGroupQuantWithDualAxis: round H to BF16 before route weighting.
-                            AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hp, mask);
-                            AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(hp, hpBf, mask);
-                            AscendC::Reg::Mul(hp, hp, pFp, mask);
-                            AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hp, mask);
-                            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                                up + offset + part * kPartSize, hpBf, mask);
-                        }
-                        // Match CANN SwigluBackwardGroupQuantWithDualAxis: dUp = (dH * gateC) * sig.
-                        AscendC::Reg::Mul(dUpFp, dHFp, gateC, mask);
-                        AscendC::Reg::Mul(dUpFp, dUpFp, sig, mask);
-                        if (limitEnabled) {
-                            AscendC::Reg::Mul(dUpFp, dUpFp, upInd, mask);
-                        }
-                        // Match CANN SwigluBackwardGroupQuantWithDualAxis:
-                        // dGate = (((1 - sig) * gateC + 1) * sig * upC) * dH.
-                        AscendC::Reg::Muls(oneMinusS, sig, -kOne, mask);
-                        AscendC::Reg::Adds(oneMinusS, oneMinusS, kOne, mask);
-                        AscendC::Reg::Mul(inner, oneMinusS, gateC, mask);
-                        AscendC::Reg::Adds(inner, inner, kOne, mask);
-                        AscendC::Reg::Mul(term, inner, sig, mask);
-                        AscendC::Reg::Mul(term, term, upC, mask);
-                        AscendC::Reg::Mul(dGateFp, term, dHFp, mask);
-                        if (limitEnabled) {
-                            AscendC::Reg::Mul(dGateFp, dGateFp, gateInd, mask);
+                        if (situ) {
+                            // SiTU-GLU: RunSiTUGLU-parity value legs + gradient
+                            // tail. Softcap replaces the dsv4 clamp, so
+                            // limitEnabled is false and no indicators apply.
+                            MEGA_MOE_SITUGLU_BACKWARD_GRAD(softcapUp, situH, dUpFp, dGateFp, dHFp, gateFp, upFp,
+                                                           betaGate, invBetaGate, betaUp, invBetaUp, mask, situOne,
+                                                           situC1, situC2, situBetaGate, situZ, situNeg, situExp,
+                                                           situDenom, situGateAct, situT1, situT2, situUpAct, situAbs,
+                                                           situSqr, situPoly, situTmp, situCmp, situSig,
+                                                           situOneMinusSig, situAPrime);
+                            if constexpr (ComputeHp) {
+                                AscendC::Reg::RegTensor<float> hp;
+                                AscendC::Reg::RegTensor<bfloat16_t> hpBf;
+                                // Hp mirrors the forward SiTU chain: one rounding after route weighting.
+                                AscendC::Reg::Mul(hp, situH, pFp, mask);
+                                AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hp, mask);
+                                AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
+                                    up + offset + part * kPartSize, hpBf, mask);
+                            }
+                        } else {
+                            // sigmoid / silu / silu' use the CLAMPED gate.
+                            AscendC::Reg::Muls(neg, gateC, -kOne, mask);
+                            AscendC::Reg::Exp(exp, neg, mask);
+                            AscendC::Reg::Adds(denom, exp, kOne, mask);
+                            AscendC::Reg::Div(sig, oneFp, denom, mask);
+                            if constexpr (ComputeHp) {
+                                AscendC::Reg::RegTensor<float> hp;
+                                AscendC::Reg::RegTensor<bfloat16_t> hpBf;
+                                AscendC::Reg::Mul(silu, gateC, sig, mask);
+                                AscendC::Reg::Mul(hp, silu, upC, mask);
+                                // Match CANN SwigluGroupQuantWithDualAxis: round H to BF16 before route weighting.
+                                AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hp, mask);
+                                AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(hp, hpBf, mask);
+                                AscendC::Reg::Mul(hp, hp, pFp, mask);
+                                AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hp, mask);
+                                AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
+                                    up + offset + part * kPartSize, hpBf, mask);
+                            }
+                            // Match CANN SwigluBackwardGroupQuantWithDualAxis: dUp = (dH * gateC) * sig.
+                            AscendC::Reg::Mul(dUpFp, dHFp, gateC, mask);
+                            AscendC::Reg::Mul(dUpFp, dUpFp, sig, mask);
+                            if (limitEnabled) {
+                                AscendC::Reg::Mul(dUpFp, dUpFp, upInd, mask);
+                            }
+                            // Match CANN SwigluBackwardGroupQuantWithDualAxis:
+                            // dGate = (((1 - sig) * gateC + 1) * sig * upC) * dH.
+                            AscendC::Reg::Muls(oneMinusS, sig, -kOne, mask);
+                            AscendC::Reg::Adds(oneMinusS, oneMinusS, kOne, mask);
+                            AscendC::Reg::Mul(inner, oneMinusS, gateC, mask);
+                            AscendC::Reg::Adds(inner, inner, kOne, mask);
+                            AscendC::Reg::Mul(term, inner, sig, mask);
+                            AscendC::Reg::Mul(term, term, upC, mask);
+                            AscendC::Reg::Mul(dGateFp, term, dHFp, mask);
+                            if (limitEnabled) {
+                                AscendC::Reg::Mul(dGateFp, dGateFp, gateInd, mask);
+                            }
                         }
                         AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(dUpOut, dUpFp, mask);
                         AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(dGateOut, dGateFp, mask);
@@ -1083,12 +1224,30 @@ private:
         // The disabled limit (FLT_MAX) makes the clamps numerical no-ops;
         // skip them entirely so the unlimited path pays nothing extra.
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
+        const bool situ = params_.actMode == kW8A8ActModeSitu;
+        const float betaGate = params_.betaGate;
+        const float betaUp = params_.betaUp;
+        const bool softcapUp = betaUp > 0.0F;
+        const float invBetaGate = 1.0F / betaGate;
+        const float invBetaUp = 1.0F / betaUp;
         __ubuf__ bfloat16_t* gate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         __ubuf__ bfloat16_t* up = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         __ubuf__ bfloat16_t* h = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
 
         __VEC_SCOPE__
         {
+            // SiTU-GLU scratch: constants duplicated once per tile; the legs
+            // expand in-place via macro (see situglu_activation.hpp).
+            AscendC::Reg::RegTensor<float> situOne, situC1, situC2, situBetaGate, situZ, situNeg, situExp, situDenom,
+                situGateAct, situT1, situT2, situUpAct, situAbs, situSqr, situPoly, situTmp;
+            AscendC::Reg::MaskReg situCmp;
+            if (situ) {
+                auto allConst = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
+                AscendC::Reg::Duplicate(situOne, 1.0F, allConst);
+                AscendC::Reg::Duplicate(situC1, -0.333327681F, allConst);
+                AscendC::Reg::Duplicate(situC2, 0.133152977F, allConst);
+                AscendC::Reg::Duplicate(situBetaGate, betaGate, allConst);
+            }
             for (uint16_t row = 0; row < mSize; ++row) {
                 uint32_t remaining = nSize;
                 for (uint16_t repeat = 0; repeat < repeatsPerRow; ++repeat) {
@@ -1132,14 +1291,24 @@ private:
                             AscendC::Reg::Max(upFp, upFp, negLimitReg, mask);
                             AscendC::Reg::Min(upFp, upFp, limitReg, mask);
                         }
-                        AscendC::Reg::Duplicate(oneFp, kOne, mask);
-                        AscendC::Reg::Muls(neg, gateFp, -kOne, mask);
-                        AscendC::Reg::Exp(exp, neg, mask);
-                        AscendC::Reg::Adds(denom, exp, kOne, mask);
-                        AscendC::Reg::Div(sig, oneFp, denom, mask);
-                        AscendC::Reg::Mul(silu, sig, gateFp, mask);
-                        siluRounded = silu;  // Same FP32 fused activation as forward.
-                        AscendC::Reg::Mul(result, siluRounded, upFp, mask);
+                        if (situ) {
+                            // SiTU-GLU: A(g)*B(u) via the RunSiTUGLU-parity legs;
+                            // softcap replaces the clamp (limitEnabled is false).
+                            MEGA_MOE_SITUGLU_BACKWARD_LEGS(softcapUp, result, gateFp, upFp, invBetaGate, betaUp,
+                                                           invBetaUp, mask, situOne, situC1, situC2, situBetaGate,
+                                                           situZ, situNeg, situExp, situDenom, situGateAct, situT1,
+                                                           situT2, situUpAct, situAbs, situSqr, situPoly, situTmp,
+                                                           situCmp);
+                        } else {
+                            AscendC::Reg::Duplicate(oneFp, kOne, mask);
+                            AscendC::Reg::Muls(neg, gateFp, -kOne, mask);
+                            AscendC::Reg::Exp(exp, neg, mask);
+                            AscendC::Reg::Adds(denom, exp, kOne, mask);
+                            AscendC::Reg::Div(sig, oneFp, denom, mask);
+                            AscendC::Reg::Mul(silu, sig, gateFp, mask);
+                            siluRounded = silu;  // Same FP32 fused activation as forward.
+                            AscendC::Reg::Mul(result, siluRounded, upFp, mask);
+                        }
                         AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(output, result, mask);
                         AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
                             h + offset + part * kPartSize, output, mask);
