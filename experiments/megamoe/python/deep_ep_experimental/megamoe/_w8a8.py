@@ -364,7 +364,7 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
     return finish
 
 
-def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, prepared,
+def _launch_forward(owner, x, ids, p, w1, w2, out, beta1, save_gate_up, save_dispatch, capture, shared, prepared,
                     legacy, activation="swiglu", beta2=0.0):
     allocations = _extension()._StreamAllocations()
     if prepared is None:
@@ -389,7 +389,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         q1[1],
         q2[1],
         out,
-        limit,
+        beta1,
         save_gate_up,
         save_dispatch,
         capture,
@@ -404,7 +404,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
     return state, q1, allocations
 
 
-def _saved_gate_up_planes(raw, rows, ffn, limit, situ=False):
+def _saved_gate_up_planes(raw, rows, ffn, beta1, situ=False):
     # Planes are capacity-strided; autograd keeps their active row prefix.
     # The three clip bit-mask planes are SwiGLU-only (dsv4 clamp recovery):
     # SiTU-GLU saves data+scale planes only even though beta_gate > 0.
@@ -414,7 +414,7 @@ def _saved_gate_up_planes(raw, rows, ffn, limit, situ=False):
     if situ:
         mask_widths = ()
     else:
-        mask_widths = (ffn // 8,) * 3 if limit else ()
+        mask_widths = (ffn // 8,) * 3 if beta1 else ()
     widths = (ffn, ffn, ffn // 32, ffn // 32) + mask_widths
     pieces = raw.view(-1).split([capacity * width for width in widths])
     gate, up, gs, us, *masks = [plane.view(capacity, width)[:rows] for plane, width in zip(pieces, widths)]
@@ -512,7 +512,7 @@ def _provided_weights(ctx, device, needs_routed, recompute_shared):
 class W8A8Function(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, prepared,
+        ctx, owner, beta1, x, ids, p, w1, w2, out, sw1, sw2, prepared,
         weight_grad_dtype, weight_grad_out, prepared_shared, backward_weights_provider=None, legacy_weights=None,
         activation="swiglu", beta2=0.0,
     ):
@@ -523,11 +523,11 @@ class W8A8Function(torch.autograd.Function):
         # never come from the caller at backward time.
         ctx.activation = activation
         ctx.beta2 = beta2
-        # Shared saved-state plumbing normalizes limit to 0 for SiTU-GLU: the
+        # Shared saved-state plumbing normalizes beta1 to 0 for SiTU-GLU: the
         # SwiGLU clip-mask planes are family-specific, and both the kernels and
         # the harness size/decode the shared state from this value. The betas
         # travel through ctx.activation/ctx.beta2 instead.
-        ctx.shared_limit = limit if activation == "swiglu" else 0.0
+        ctx.shared_limit = beta1 if activation == "swiglu" else 0.0
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
         capture = getattr(owner, "_timer_capture", None)
@@ -554,7 +554,7 @@ class W8A8Function(torch.autograd.Function):
             w1,
             w2,
             out,
-            limit,
+            beta1,
             owner.gmm1_save_type,
             owner.save_dispatched_x,
             capture is not None,
@@ -589,7 +589,7 @@ class W8A8Function(torch.autograd.Function):
             buffers.append(state.gate_up)
         allocations.remember(buffers)
         ctx.allocations = allocations
-        ctx.owner, ctx.limit, ctx.recompute, ctx.p_dtype = owner, limit, recompute, p.dtype
+        ctx.owner, ctx.beta1, ctx.recompute, ctx.p_dtype = owner, beta1, recompute, p.dtype
         ctx.backward_weights_provider = backward_weights_provider
         ctx.has_prepared_shared = prepared_shared is not None
         dgrad = shared_weights = ()
@@ -654,7 +654,7 @@ class W8A8Function(torch.autograd.Function):
             rows = sum(counts)
             maps = routes[:rows]
             if not ctx.recompute:
-                saved = _saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.limit,
+                saved = _saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.beta1,
                                               ctx.activation != "swiglu")
             token_pair = ()
             if ctx.rebuild_dispatch is not None:
@@ -726,7 +726,7 @@ class W8A8Function(torch.autograd.Function):
                 offsets,
                 () if ctx.recompute else saved,
                 (*weights, *saved) if ctx.recompute else weights,
-                ctx.limit,
+                ctx.beta1,
                 capture is not None,
                 ctx.allocations,
                 shared,
@@ -826,10 +826,13 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         activation="swiglu"):
     # Same overload contract as the BF16/quantized pipelines: swiglu takes the
     # dsv4 clamp float, situglu takes a (beta_gate, beta_up) tuple. beta1 is
-    # overloaded by family on the C++ side (swiglu: clamp limit, situ:
+    # overloaded by family end to end (swiglu: FP32 clamp limit, situ:
     # beta_gate); beta2 is beta_up (0 = linear up sentinel).
     activation_name, beta1, beta2 = _resolve_activation(activation, activation_clamp)
-    limit = training_clamp(activation_clamp) if activation_name == "swiglu" else beta1
+    if activation_name == "swiglu":
+        # training_clamp keeps the slot FP32-rounded for forward, callbacks,
+        # saved-state sizing and backward alike.
+        beta1 = training_clamp(activation_clamp)
     bs, h, f = y.shape[0], buffer.hidden, buffer.intermediate_hidden
     runtime = buffer._runtime
     e = buffer.num_experts // runtime.world_size
@@ -895,19 +898,19 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             w2.record_stream(caller)
         if gradients:
             y, counts = W8A8Function.apply(
-                buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, prepared, weight_grad_dtype, destinations,
+                buffer, beta1, x, ids, p, w1, w2, y, sw1, sw2, prepared, weight_grad_dtype, destinations,
                 prepared_shared, backward_weights_provider, legacy, activation_name, beta2,
             )
         else:
             provider = getattr(buffer, "shared_forward", None)
             # SiTU-GLU shared plumbing takes 0 in the SwiGLU clamp slot.
-            shared_limit = limit if activation_name == "swiglu" else 0.0
+            shared_limit = beta1 if activation_name == "swiglu" else 0.0
             finish = None
             if sw1 is not None and provider is not None:
                 finish = start_shared_forward(provider, x, sw1, sw2, False, shared_limit)
             shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer, prepared_shared)
             state, _, _ = _launch_forward(
-                buffer, x, ids, p, w1, w2, y, limit, "none", False, False, shared_inputs, prepared, legacy,
+                buffer, x, ids, p, w1, w2, y, beta1, "none", False, False, shared_inputs, prepared, legacy,
                 activation_name, beta2,
             )
             counts = state.counts

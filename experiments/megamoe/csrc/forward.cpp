@@ -314,17 +314,18 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
 
 W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                         torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
-                                        double limit, const std::string& save_gate_up, bool save_dispatched_x,
+                                        double activation_beta1, const std::string& save_gate_up,
+                                        bool save_dispatched_x,
                                         bool capture_timer, bool fp32_topk, const StreamAllocations& inputs,
                                         const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
                                         uint32_t udma_stages, const std::string& activation, double activation_beta2)
 {
-    TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(limit) && limit >= 0 &&
-                    limit <= std::numeric_limits<float>::max(),
-                "Invalid W8A8 training plan or SwiGLU clamp");
-    // limit is the family-overloaded beta1 slot: SwiGLU dsv4 clamp limit or
+    TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(activation_beta1) && activation_beta1 >= 0 &&
+                    activation_beta1 <= std::numeric_limits<float>::max(),
+                "Invalid W8A8 training plan or activation beta1");
+    // activation_beta1 is overloaded by family: SwiGLU dsv4 clamp limit or
     // SiTU-GLU beta_gate; activation_beta2 is the SiTU beta_up.
-    const auto act = ResolveQuantizedActivation(activation, limit, activation_beta2);
+    const auto act = ResolveQuantizedActivation(activation, activation_beta1, activation_beta2);
     const bool swiglu_family =
         act.act_mode == static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::SWIGLU);
     const bool situ = !swiglu_family;
@@ -356,7 +357,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         // SiTU-GLU softcap needs no gradient masks, so beta_gate > 0 must not
         // allocate them.
         gate_up = torch::empty(
-            {(capacity + 31) / 32 * 32, n + n / 32 + (swiglu_family && limit > 0 ? 3 * (n / 16) : 0)},
+            {(capacity + 31) / 32 * 32, n + n / 32 + (swiglu_family && activation_beta1 > 0 ? 3 * (n / 16) : 0)},
             options.dtype(torch::kUInt8));
     }
     W8A8ForwardState saved{
@@ -373,7 +374,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     tiling.udmaStages = W8A8TrainingTransport(udma_stages);
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveGateUpBf16 = save_bf16;
-    tiling.saveClipMasks = save_mx && swiglu_family && limit > 0;
+    tiling.saveClipMasks = save_mx && swiglu_family && activation_beta1 > 0;
     tiling.clampLimit = act.clamp_limit;
     if (!swiglu_family) {
         // SiTU-GLU: switch the epilogue's actMode dispatch (RunGatedActivationTile
@@ -397,9 +398,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         c10_npu::NPUCachingAllocator::recordStream(context_.storage().data_ptr(), stream);
         c10_npu::NPUCachingAllocator::recordStream(workspace_.storage().data_ptr(), stream);
     }
-    // SiTU-GLU normalizes the shared expert's limit to 0 (no SwiGLU clip
+    // SiTU-GLU normalizes the shared expert's clamp slot to 0 (no SwiGLU clip
     // masks in the saved state) and carries the softcap betas explicitly.
-    SharedBF16Launch local(shared, x, situ ? 0.0F : static_cast<float>(limit), inputs, false, false,
+    SharedBF16Launch local(shared, x, situ ? 0.0F : static_cast<float>(activation_beta1), inputs, false, false,
                            platform_.block_dim, false, false, false, 0, situ, act.beta_gate, act.beta_up);
     if (save_dispatched_x && dispatch_bf16) {
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");

@@ -126,7 +126,8 @@ public:
 
     W8A8ForwardState training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
-                                      double limit, const std::string& save_gate_up, bool save_dispatched_x,
+                                      double activation_beta1, const std::string& save_gate_up,
+                                      bool save_dispatched_x,
                                       bool capture_timer, bool fp32_topk, const StreamAllocations& inputs,
                                       const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
                                       uint32_t udma_stages, const std::string& activation = "swiglu",
@@ -174,7 +175,7 @@ public:
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
         torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
         torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
-        const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer,
+        const std::vector<torch::Tensor>& weight_pairs, double activation_beta1, bool capture_timer,
         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
         bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages,
         bool transpose_weight_grad, bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out,
