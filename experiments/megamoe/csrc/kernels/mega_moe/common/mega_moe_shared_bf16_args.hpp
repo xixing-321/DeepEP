@@ -26,5 +26,13 @@ struct SharedBF16Args {
     uint32_t transposeWeightGrad;
     // Optional persisted MXFP8 planes. gateUp is then forward-only BF16 scratch.
     uint64_t savedGateUp;
+    // Activation family, wire values per MegaMoeTrainW8A8::kW8A8ActMode*
+    // (SWIGLU=0, SITU=1). SiTU-GLU keeps limit == 0 so every SwiGLU clamp
+    // gate (saved-state mask planes, bound selects) routes to the unlimited
+    // path; the softcap betas live here instead, with betaGate > 0 and
+    // betaUp == 0 selecting the raw linear up branch.
+    uint8_t actMode;
+    float betaGate;
+    float betaUp;
 };
 }  // namespace MegaMoeImpl

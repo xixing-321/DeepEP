@@ -24,7 +24,8 @@ struct SharedBF16Launch {
     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
                      const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0,
                      bool fp32_weight_grad = false, bool allowTokenQuant = false,
-                     bool allowRoutedDy = false, uint64_t replaySourceX = 0)
+                     bool allowRoutedDy = false, uint64_t replaySourceX = 0,
+                     bool situ = false, float beta_gate = 0.0f, float beta_up = 0.0f)
     {
         if (tensors.empty()) return;
         const size_t base = backward ? 6 : 4;
@@ -61,7 +62,14 @@ struct SharedBF16Launch {
         args.m = m;
         args.h = h;
         args.f = f;
-        args.limit = limit;
+        // SiTU-GLU normalizes limit to 0 (the SwiGLU clamp slot is meaningless
+        // for it) and carries the softcap betas in dedicated slots, so the
+        // saved-state byte formula below and every kernel-side `limit > 0`
+        // gate skip the SwiGLU clip-mask planes automatically.
+        args.limit = situ ? 0.0f : limit;
+        args.actMode = situ ? 1U : 0U;  // MegaMoeTrainW8A8::kW8A8ActModeSitu/Swiglu
+        args.betaGate = situ ? beta_gate : 0.0f;
+        args.betaUp = situ ? beta_up : 0.0f;
         args.recompute = recompute;
         args.x = input(0, {m, h}, "shared X");
         // The weight slots carry shape metadata in MXFP8 mode. The GEMMs consume the MX pairs below.
@@ -73,7 +81,7 @@ struct SharedBF16Launch {
         if (saved.defined() && saved.scalar_type() == torch::kUInt8) {
             CheckTensor(saved, 1, "shared MXFP8 Gate/Up");
             const int64_t elements = m * f;
-            const int64_t bytes = 2 * elements + 2 * (elements / 32) + (limit > 0 ? 3 * (elements / 8) : 0);
+            const int64_t bytes = 2 * elements + 2 * (elements / 32) + (args.limit > 0 ? 3 * (elements / 8) : 0);
             TORCH_CHECK(!recompute && saved.device() == like.device() && saved.numel() == bytes,
                         "Invalid shared MXFP8 Gate/Up state for the current shape, clamp or recompute mode");
             inputs.RecordIfForeign(saved);

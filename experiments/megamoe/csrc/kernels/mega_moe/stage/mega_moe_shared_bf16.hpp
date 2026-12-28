@@ -7,12 +7,14 @@
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
+#include "epilogue/activation/situglu_activation.hpp"
 #include "stage/mega_moe_shared_saved_gate_up.hpp"
 
 namespace MegaMoeSharedBF16 {
 using namespace AscendC;
 using MegaMoeImpl::SharedBF16Args;
 using MegaMoeImpl::SharedMXPair;
+using MegaMoeTrainW8A8::kW8A8ActModeSitu;
 #if defined(DEEPEP_MEGAMOE_LEGACY_SHARED_HP)
 using SharedHpQuant = MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<MegaMoeTrainW8A8::SavedGateUpQuantUbLayout, false>;
 #else
@@ -278,6 +280,15 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
     auto dzu = reinterpret_cast<__ubuf__ bfloat16_t*>(du.GetPhyAddr());
     const float bound = s.limit > 0 ? s.limit : 0x1.fffffep127f;
     const bool clipped = s.limit > 0;
+    // SiTU-GLU scalars (limit is the disabled sentinel, so the SwiGLU clamp
+    // branch above never fires for it). softcapUp mirrors the routed epilogue:
+    // beta_up > 0 applies the up-branch softcap, 0 is the raw linear up.
+    const bool situ = s.actMode == kW8A8ActModeSitu;
+    const float betaGate = s.betaGate;
+    const float betaUp = s.betaUp;
+    const bool softcapUp = betaUp > 0.0f;
+    const float invBetaGate = 1.0f / betaGate;
+    const float invBetaUp = 1.0f / betaUp;
     for (uint64_t i = begin + uint64_t(worker) * block; i < stop; i += uint64_t(workers) * block) {
         const uint32_t count = stop - i < block ? stop - i : block;
         const uint16_t vectors = count / 64;  // F is an aligned BF16 GEMM width.
@@ -298,6 +309,21 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
         }
         __VEC_SCOPE__
         {
+            // SiTU-GLU scratch: constants duplicated once per tile under the
+            // situ runtime flag; the legs expand in place via macro (macros,
+            // not __simd_callee__ functions — see situglu_activation.hpp for
+            // the bisheng VF-selector constraint).
+            Reg::RegTensor<float> situOne, situC1, situC2, situBetaGate, situZ, situNeg, situExp, situDenom,
+                situGateAct, situT1, situT2, situUpAct, situAbs, situSqr, situPoly, situTmp, situSig,
+                situOneMinusSig, situAPrime;
+            Reg::MaskReg situCmp;
+            if (situ) {
+                auto allConst = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+                Reg::Duplicate(situOne, 1.0f, allConst);
+                Reg::Duplicate(situC1, -0.333327681f, allConst);
+                Reg::Duplicate(situC2, 0.133152977f, allConst);
+                Reg::Duplicate(situBetaGate, betaGate, allConst);
+            }
             for (uint16_t j = 0; j < vectors; ++j) {
                 const uint32_t off = j * 64U;
                 auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
@@ -307,6 +333,36 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                 Reg::Cast<float, bfloat16_t, toFloat>(rawG, tmp, mask);
                 Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, u + off);
                 Reg::Cast<float, bfloat16_t, toFloat>(rawU, tmp, mask);
+                if (situ) {
+                    // SiTU-GLU consumes the raw casts: the disabled clamp
+                    // sentinel makes the SwiGLU bound selects no-ops anyway.
+                    Reg::RegTensor<float> actFp, dUpFp, dGateFp;
+                    if constexpr (Backward) {
+                        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, dy + off);
+                        Reg::Cast<float, bfloat16_t, toFloat>(dh, tmp, mask);
+                        MEGA_MOE_SITUGLU_BACKWARD_GRAD(softcapUp, actFp, dUpFp, dGateFp, dh, rawG, rawU, betaGate,
+                                                       invBetaGate, betaUp, invBetaUp, mask, situOne, situC1,
+                                                       situC2, situBetaGate, situZ, situNeg, situExp, situDenom,
+                                                       situGateAct, situT1, situT2, situUpAct, situAbs, situSqr,
+                                                       situPoly, situTmp, situCmp, situSig, situOneMinusSig,
+                                                       situAPrime);
+                    } else {
+                        MEGA_MOE_SITUGLU_BACKWARD_LEGS(softcapUp, actFp, rawG, rawU, invBetaGate, betaUp, invBetaUp,
+                                                       mask, situOne, situC1, situC2, situBetaGate, situZ, situNeg,
+                                                       situExp, situDenom, situGateAct, situT1, situT2, situUpAct,
+                                                       situAbs, situSqr, situPoly, situTmp, situCmp);
+                    }
+                    // Single BF16 round of the FP32 legs, exactly like the
+                    // routed epilogue's quantization chain.
+                    Reg::Cast<bfloat16_t, float, toBF>(tmp, actFp, mask);
+                    Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(z + off, tmp, mask);
+                    if constexpr (Backward) {
+                        Reg::Cast<bfloat16_t, float, toBF>(tmp, dGateFp, mask);
+                        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzg + off, tmp, mask);
+                        Reg::Cast<bfloat16_t, float, toBF>(tmp, dUpFp, mask);
+                        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzu + off, tmp, mask);
+                    }
+                } else {
                 Reg::Duplicate(hi, bound, mask);
                 Reg::Duplicate(lo, -bound, mask);
                 Reg::Duplicate(one, 1.0f, mask);
@@ -370,6 +426,7 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                     Reg::Cast<bfloat16_t, float, toBF>(tmp, gradU, mask);
                     Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzu + off, tmp, mask);
                 }
+                }
             }
         }
         // Only the original BF16 clipping decision can suppress a decoded gradient.
@@ -429,6 +486,14 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
     if (ownBegin >= stop) return;
     const float bound = s.limit > 0 ? s.limit : 0x1.fffffep127f;
     const bool clipped = s.limit > 0;
+    // SiTU-GLU scalars (see Activation<>): the disabled clamp sentinel keeps
+    // the SwiGLU mask bookkeeping off and the legs macro replaces the math.
+    const bool situ = s.actMode == kW8A8ActModeSitu;
+    const float betaGate = s.betaGate;
+    const float betaUp = s.betaUp;
+    const bool softcapUp = betaUp > 0.0f;
+    const float invBetaGate = 1.0f / betaGate;
+    const float invBetaUp = 1.0f / betaUp;
     MegaMoeTrainW8A8Vec::TrainMxQuant quant;
     SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
@@ -485,6 +550,19 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
         if constexpr (Packed) PackedTile(slot).Decode(gate, up, count, clipped);
         __VEC_SCOPE__
         {
+            // SiTU-GLU scratch: constants duplicated once per chunk under the
+            // situ runtime flag (macros expand in place — situglu_activation.hpp).
+            Reg::RegTensor<float> situOne, situC1, situC2, situBetaGate, situZ, situNeg, situExp, situDenom,
+                situGateAct, situT1, situT2, situUpAct, situAbs, situSqr, situPoly, situTmp, situSig,
+                situOneMinusSig, situAPrime;
+            Reg::MaskReg situCmp;
+            if (situ) {
+                auto allConst = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+                Reg::Duplicate(situOne, 1.0f, allConst);
+                Reg::Duplicate(situC1, -0.333327681f, allConst);
+                Reg::Duplicate(situC2, 0.133152977f, allConst);
+                Reg::Duplicate(situBetaGate, betaGate, allConst);
+            }
             for (uint16_t j = 0; j < vectors; ++j) {
                 const uint32_t off = j * 64U;
                 auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
@@ -494,6 +572,22 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
                 Reg::Cast<float, bfloat16_t, toFloat>(rawG, tmp, mask);
                 Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, u + off);
                 Reg::Cast<float, bfloat16_t, toFloat>(rawU, tmp, mask);
+                if (situ) {
+                    Reg::RegTensor<float> actFp, dUpFp, dGateFp;
+                    Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, dy + off);
+                    Reg::Cast<float, bfloat16_t, toFloat>(dh, tmp, mask);
+                    MEGA_MOE_SITUGLU_BACKWARD_GRAD(softcapUp, actFp, dUpFp, dGateFp, dh, rawG, rawU, betaGate,
+                                                   invBetaGate, betaUp, invBetaUp, mask, situOne, situC1, situC2,
+                                                   situBetaGate, situZ, situNeg, situExp, situDenom, situGateAct,
+                                                   situT1, situT2, situUpAct, situAbs, situSqr, situPoly, situTmp,
+                                                   situCmp, situSig, situOneMinusSig, situAPrime);
+                    Reg::Cast<bfloat16_t, float, toBF>(tmp, actFp, mask);
+                    Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(z + off, tmp, mask);
+                    Reg::Cast<bfloat16_t, float, toBF>(tmp, dGateFp, mask);
+                    Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzg + off, tmp, mask);
+                    Reg::Cast<bfloat16_t, float, toBF>(tmp, dUpFp, mask);
+                    Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzu + off, tmp, mask);
+                } else {
                 Reg::Duplicate(hi, bound, mask);
                 Reg::Duplicate(lo, -bound, mask);
                 Reg::Duplicate(one, 1.0f, mask);
@@ -539,6 +633,7 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
                 Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzg + off, tmp, mask);
                 Reg::Cast<bfloat16_t, float, toBF>(tmp, gradU, mask);
                 Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzu + off, tmp, mask);
+                }
             }
         }
         // Finish reading this slot's masks before releasing it for prefetch.
@@ -605,6 +700,14 @@ struct ActivationCursor {
             auto z = reinterpret_cast<__ubuf__ bfloat16_t*>(act.GetPhyAddr());
             const float bound = s.limit > 0 ? s.limit : 0x1.fffffep127f;
             const bool clipped = s.limit > 0;
+            // SiTU-GLU scalars: the disabled clamp sentinel keeps the SwiGLU
+            // selects no-ops, the legs macro replaces the activation math.
+            const bool situ = s.actMode == kW8A8ActModeSitu;
+            const float betaGate = s.betaGate;
+            const float betaUp = s.betaUp;
+            const bool softcapUp = betaUp > 0.0f;
+            const float invBetaGate = 1.0f / betaGate;
+            const float invBetaUp = 1.0f / betaUp;
             const uint16_t vectors = static_cast<uint16_t>(count / 64U);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_MTE2, EVENT_ID0>();
             MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
@@ -614,6 +717,18 @@ struct ActivationCursor {
             if (s.savedGateUp) SavedGateUp(s).Save(gate, up, pos, count, s.limit);
             __VEC_SCOPE__
             {
+                // SiTU-GLU scratch: constants duplicated once per tile (macros
+                // expand in place — see situglu_activation.hpp).
+                Reg::RegTensor<float> situOne, situC1, situC2, situBetaGate, situZ, situNeg, situExp, situDenom,
+                    situGateAct, situT1, situT2, situUpAct, situAbs, situSqr, situPoly, situTmp;
+                Reg::MaskReg situCmp;
+                if (situ) {
+                    auto allConst = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+                    Reg::Duplicate(situOne, 1.0f, allConst);
+                    Reg::Duplicate(situC1, -0.333327681f, allConst);
+                    Reg::Duplicate(situC2, 0.133152977f, allConst);
+                    Reg::Duplicate(situBetaGate, betaGate, allConst);
+                }
                 for (uint16_t j = 0; j < vectors; ++j) {
                     const uint32_t off = j * 64U;
                     auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
@@ -623,6 +738,16 @@ struct ActivationCursor {
                     Reg::Cast<float, bfloat16_t, toFloat>(rawG, tmp, mask);
                     Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, u + off);
                     Reg::Cast<float, bfloat16_t, toFloat>(rawU, tmp, mask);
+                    if (situ) {
+                        Reg::RegTensor<float> actFp;
+                        MEGA_MOE_SITUGLU_BACKWARD_LEGS(softcapUp, actFp, rawG, rawU, invBetaGate, betaUp, invBetaUp,
+                                                       mask, situOne, situC1, situC2, situBetaGate, situZ, situNeg,
+                                                       situExp, situDenom, situGateAct, situT1, situT2, situUpAct,
+                                                       situAbs, situSqr, situPoly, situTmp, situCmp);
+                        // Single BF16 round of the FP32 legs before the MX quant.
+                        Reg::Cast<bfloat16_t, float, toBF>(tmp, actFp, mask);
+                        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(z + off, tmp, mask);
+                    } else {
                     Reg::Duplicate(hi, bound, mask);
                     Reg::Duplicate(lo, -bound, mask);
                     Reg::Min(gf, rawG, hi, mask);
@@ -640,6 +765,7 @@ struct ActivationCursor {
                     Reg::Mul(t, silu, uf, mask);
                     Reg::Cast<bfloat16_t, float, toBF>(tmp, t, mask);
                     Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(z + off, tmp, mask);
+                    }
                 }
             }
             SharedHpQuant quant;

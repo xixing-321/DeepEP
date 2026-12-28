@@ -13,6 +13,13 @@ struct TrainParams {
     uint32_t rank, world, tokens, maxTokens, hidden, ffn, topk, experts;
     uint32_t capacity, saveMode, generation, topkWeightType;  // 0=BF16, 1=FP32 p/dp.
     float limit;
+    // Activation-family protocol value (kW8A8ActModeSwiglu/kW8A8ActModeSitu)
+    // plus the SiTU softcap betas, zero for SwiGLU. limit stays the dsv4
+    // clamp slot for SwiGLU and carries beta_gate for SiTU; the backward
+    // epilogue reads actMode and never applies the clamp for SiTU.
+    uint8_t actMode;
+    float betaGate;
+    float betaUp;
     uint32_t tokenXProvided;
     uint64_t peers, x, replaySourceX, p, output;
     uint64_t tokenCapacity;  // Internal token-axis scratch rows. Reuses the unused counts field.
@@ -36,7 +43,7 @@ struct TrainParams {
     uint16_t rowMajorRecomputeWeight;
     uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
 };
-static_assert(sizeof(TrainParams) == 504 + sizeof(MegaMoeImpl::SharedBF16Args),
+static_assert(sizeof(TrainParams) == 520 + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
 
 struct PeerLayout {

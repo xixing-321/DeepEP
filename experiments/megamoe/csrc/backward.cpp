@@ -267,10 +267,12 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> W8A8BackwardPlan::backward(
     torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
     torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
-    const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
+    const std::vector<torch::Tensor>& weight_pairs, double activation_beta1, bool capture_timer,
+    const StreamAllocations& inputs,
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, bool transpose_weight_grad,
-    bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out, int64_t token_pitch_rows)
+    bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out, int64_t token_pitch_rows,
+    const std::string& activation, double activation_beta2)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = experts_, h = hidden_, f = ffn_, k = topk_;
@@ -280,8 +282,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const uint32_t save_mode = compressed.empty() ? kSaveNone : (compressed.size() == 2 ? kSaveBf16 : kSaveMxFp8);
     const bool recompute = !HasSavedGateUp(save_mode);
     TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= int64_t(world_) * max_tokens_ * std::min(experts_, topk_) &&
-                    std::isfinite(limit) && limit >= 0 && limit <= std::numeric_limits<float>::max(),
-                "Invalid W8A8 backward shape or activation limit");
+                    std::isfinite(activation_beta1) && activation_beta1 >= 0 &&
+                    activation_beta1 <= std::numeric_limits<float>::max(),
+                "Invalid W8A8 backward shape or activation beta1");
+    // activation_beta1 is overloaded by family (SwiGLU clamp limit or SiTU-GLU
+    // beta_gate), mirroring training_forward.
+    const auto act = ResolveQuantizedActivation(activation, activation_beta1, activation_beta2);
+    const bool swiglu_family = act.act_mode == static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::SWIGLU);
+    const bool situ = !swiglu_family;
     TORCH_CHECK(generation_ < (1U << 31) - 1U, "W8A8 backward generation exhausted");
     const auto p_type = packed_p.scalar_type();
     TORCH_CHECK(p_type == torch::kFloat32 || p_type == torch::kBFloat16, "Invalid W8A8 route weight dtype");
@@ -328,7 +336,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         CheckTensor(device, compressed[0], {r, f}, torch::kBFloat16, "saved Gate");
         CheckTensor(device, compressed[1], {r, f}, torch::kBFloat16, "saved Up");
     } else if (!recompute) {
-        TORCH_CHECK(compressed.size() == (limit > 0 ? 7 : 4), "Incomplete saved W8A8 Gate/Up");
+        // The three clip bit-mask planes exist only for the SwiGLU dsv4 clamp;
+        // SiTU-GLU saves data+scale planes only, so beta_gate > 0 must not
+        // demand them.
+        TORCH_CHECK(compressed.size() == (swiglu_family && activation_beta1 > 0 ? 7 : 4),
+                "Incomplete saved W8A8 Gate/Up");
         for (size_t i = 0; i < 4; ++i) {
             CheckTensor(device, compressed[i], {r, i % 2 == 0 ? f : f / 32}, i % 2 == 0 ? fp8 : e8m0, "saved Gate/Up");
         }
@@ -370,8 +382,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.fp32WeightGrad = fp32_weight_grad;
     a.rowMajorRecomputeWeight = rowMajorRecompute;
     const auto replaySourceX = source_replay && recompute_shared ? reinterpret_cast<uint64_t>(dispatch.data_ptr()) : 0;
-    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad,
-                           true, !dispatch_bf16, replaySourceX);
+    // SiTU-GLU normalizes the shared expert's clamp slot to 0 (no SwiGLU clip
+    // masks in the saved state) and carries the softcap betas explicitly.
+    SharedBF16Launch local(shared, dy, situ ? 0.0F : static_cast<float>(activation_beta1), inputs, true,
+                           recompute_shared,
+                           platform_.aic, fp32_weight_grad, true, !dispatch_bf16, replaySourceX,
+                           situ, act.beta_gate, act.beta_up);
     a.shared = local.args;
     if (has_grad_out || !shared.empty()) {
         std::array<const torch::Tensor*, 4> outputs{&dw1, &dw2};
@@ -413,7 +429,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.mapStride = mapStride;
     a.saveMode = save_mode;
     a.generation = ++generation_;
-    a.limit = static_cast<float>(limit);
+    a.limit = static_cast<float>(activation_beta1);
+    a.actMode = act.act_mode;
+    a.betaGate = act.beta_gate;
+    a.betaUp = act.beta_up;
     a.topkWeightType = p_type == torch::kFloat32;
     if (stream.unwrap() != peers_stream_) {
         c10_npu::NPUCachingAllocator::recordStream(peers_.storage().data_ptr(), stream);
@@ -471,7 +490,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         a.sqg = inputAddress(compressed[1]);
         a.upq = inputAddress(compressed[2]);
         a.squ = inputAddress(compressed[3]);
-        if (limit > 0) {
+        // The clip bit-mask planes are SwiGLU-only; SiTU-GLU saves four
+        // planes, so beta_gate > 0 must not index the missing masks.
+        if (swiglu_family && activation_beta1 > 0) {
             a.gateHigh = inputAddress(compressed[4]);
             a.upLow = inputAddress(compressed[5]);
             a.upHigh = inputAddress(compressed[6]);

@@ -7,6 +7,12 @@
 namespace MegaMoeTrainW8A8 {
 // Frozen W8A8 saved-state and UB contract. No BF16 operator dependency.
 constexpr uint32_t kSaveNone = 1, kSaveBf16 = 2, kSaveMxFp8 = 3;
+// Activation-family wire values, numbered as MegaMoeImpl::MegaMoeActMode
+// (SWIGLU=0, SITU=1). TrainParams and the backward epilogue Arguments carry
+// plain uint8_t protocol values, so the host resolver (plan.hpp) maps the
+// activation string once for both the forward tiling and this ABI.
+constexpr uint8_t kW8A8ActModeSwiglu = 0U;
+constexpr uint8_t kW8A8ActModeSitu = 1U;
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 __host_aicore__
 #elif defined(__CCE__)

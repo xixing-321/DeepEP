@@ -69,10 +69,12 @@ PYBIND11_MODULE(_C, module)
              py::arg("udma_stages") = 0)
 #endif
         .def("training_forward", &Plan::training_forward, py::arg("x"), py::arg("ids"), py::arg("p"), py::arg("w1"),
-             py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
+             py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("activation_beta1"),
+             py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
              py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
-             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default)
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
+             py::arg("activation") = "swiglu", py::arg("activation_beta2") = 0.0)
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
@@ -95,12 +97,13 @@ PYBIND11_MODULE(_C, module)
              py::arg("ranks_per_node") = 0, py::arg("dispatch_qp_weights") = std::vector<int64_t>{})
         .def("backward", &W8A8BackwardPlan::backward, py::arg("dy"), py::arg("packed_p"), py::arg("dispatch"),
              py::arg("scales"), py::arg("maps"), py::arg("offsets"), py::arg("compressed"), py::arg("weight_pairs"),
-             py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
+             py::arg("activation_beta1"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
              py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("transpose_weight_grad") = false, py::arg("fp32_weight_grad") = true,
-             py::arg("weight_grad_out") = std::vector<torch::Tensor>{}, py::arg("token_pitch_rows") = 0);
+             py::arg("weight_grad_out") = std::vector<torch::Tensor>{}, py::arg("token_pitch_rows") = 0,
+             py::arg("activation") = "swiglu", py::arg("activation_beta2") = 0.0);
 #endif
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),

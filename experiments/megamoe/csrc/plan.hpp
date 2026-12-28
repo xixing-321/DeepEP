@@ -15,6 +15,7 @@
 #include "host_utils.hpp"
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_bf16_tiling.hpp"
+#include "kernels/mega_moe/common/mega_moe_constants.hpp"
 
 namespace MegaMoeOptimized {
 struct MegaMoeOptimizedTilingData;
@@ -39,6 +40,57 @@ struct W8A8ForwardState {
     torch::Tensor gate_up;
     torch::Tensor timer;
 };
+
+// Activation-family view of (activation, beta1, beta2) for the W8A8 training
+// forward and backward launches, mirroring the BF16 plan's parameter shape:
+// beta1 is overloaded by family — SwiGLU beta1 is the dsv4 hard clamp limit L
+// (<= 0 disables, normalized to the FLT_MAX sentinel), SiTU-GLU beta1 is
+// beta_gate and beta2 is beta_up (0 = linear up). The wire values follow
+// MegaMoeActMode/MegaMoeActSubMode; the forward tiling and the backward
+// TrainParams both store plain uint8_t protocol values, so one mapping
+// serves both launches.
+struct QuantizedActivation {
+    uint8_t act_mode;
+    uint8_t act_sub_mode;
+    float clamp_limit;  // SwiGLU: beta1 (<= 0 -> FLT_MAX sentinel). SiTU: FLT_MAX.
+    float beta_gate;    // activationBeta: SITU softcap on the gate branch
+    float beta_up;      // activationAlpha: SITU softcap on the up branch
+};
+
+inline QuantizedActivation ResolveQuantizedActivation(const std::string& activation, double activation_beta1,
+                                                      double activation_beta2)
+{
+    QuantizedActivation act{};
+    act.act_mode = static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::SWIGLU);
+    act.act_sub_mode = static_cast<uint8_t>(MegaMoeImpl::MegaMoeActSubMode::DEFAULT);
+    act.clamp_limit = std::numeric_limits<float>::max();
+    act.beta_gate = 0.0F;
+    act.beta_up = 0.0F;
+    if (activation == "swiglu") {
+        if (activation_beta1 > 0.0) {
+            TORCH_CHECK(std::isfinite(activation_beta1) && activation_beta1 <= std::numeric_limits<float>::max(),
+                        "SwiGLU activation_beta1 (clamp limit) must be finite and FP32-representable");
+            act.clamp_limit = static_cast<float>(activation_beta1);
+        }
+        return act;
+    }
+    TORCH_CHECK(activation == "situglu", "activation must be 'swiglu' or 'situglu'");
+    TORCH_CHECK(activation_beta1 > 0.0, "SiTU-GLU requires activation_beta1 (beta_gate) > 0");
+    TORCH_CHECK(activation_beta2 >= 0.0, "SiTU-GLU activation_beta2 (beta_up) must be 0 (linear up) or positive");
+    TORCH_CHECK(std::isfinite(activation_beta1) && std::isfinite(activation_beta2) &&
+                    static_cast<float>(activation_beta1) < 1.0e30F && static_cast<float>(activation_beta2) < 1.0e30F,
+                "SiTU-GLU betas must be finite and far from the FLT_MAX clamp sentinel");
+    act.act_mode = static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::SITU);
+    // "LINEAR" submode means the softcap on the up branch is ACTIVE
+    // (beta2 > 0); DEFAULT keeps the raw up branch, where the kernel's
+    // hard clamp is a no-op under the default clampLimit = FLT_MAX.
+    act.act_sub_mode = activation_beta2 > 0.0
+                           ? static_cast<uint8_t>(MegaMoeImpl::MegaMoeActSubMode::LINEAR)
+                           : static_cast<uint8_t>(MegaMoeImpl::MegaMoeActSubMode::DEFAULT);
+    act.beta_gate = static_cast<float>(activation_beta1);
+    act.beta_up = static_cast<float>(activation_beta2);
+    return act;
+}
 
 // 一个 BS 对应一个准备好的计划；Python owner 保证同流串行复用及销毁顺序。
 class Plan {
@@ -74,10 +126,12 @@ public:
 
     W8A8ForwardState training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
-                                      double limit, const std::string& save_gate_up, bool save_dispatched_x,
+                                      double activation_beta1, const std::string& save_gate_up,
+                                      bool save_dispatched_x,
                                       bool capture_timer, bool fp32_topk, const StreamAllocations& inputs,
                                       const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
-                                      uint32_t udma_stages);
+                                      uint32_t udma_stages, const std::string& activation = "swiglu",
+                                      double activation_beta2 = 0.0);
 
     int64_t workspace_bytes() const
     {
@@ -121,11 +175,11 @@ public:
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
         torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
         torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
-        const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer,
+        const std::vector<torch::Tensor>& weight_pairs, double activation_beta1, bool capture_timer,
         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
         bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages,
         bool transpose_weight_grad, bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out,
-        int64_t token_pitch_rows = 0);
+        int64_t token_pitch_rows = 0, const std::string& activation = "swiglu", double activation_beta2 = 0.0);
 
 private:
     PlatformInfo platform_;
