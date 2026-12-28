@@ -103,6 +103,13 @@ def _situ_forward_fp32(gate_up, betas):
     return a * b
 
 
+def situ_shared_activation(gate, up, betas):
+    """Shared-expert reference view of the same FP32-through value. The fused
+    shared kernels have no route weight, so A*B itself is the Hp operand and
+    the single BF16 round happens at the caller (mirroring the epilogue)."""
+    return _situ_forward_fp32(torch.cat((gate.float(), up.float()), dim=-1), betas)
+
+
 def _situ_backward_fp32(dh, gate_up, betas):
     """SiTU-GLU gradients. Returns (unrounded FP32 A*B, dgate bf16, dup bf16):
     the kernel rounds Hp only after route weighting, so the caller keeps the

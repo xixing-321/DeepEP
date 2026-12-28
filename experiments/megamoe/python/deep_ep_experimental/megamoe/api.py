@@ -1345,8 +1345,9 @@ def fp8_fp4_mega_moe(
     B(u) = beta_up*tanh(u/beta_up) with beta_up None/0 selecting the linear up
     branch, y = A(g)*B(u). None defaults to Kimi K3's (4.0, 25.0). All ranks
     must call with the same activation family and betas. SiTU-GLU has no dsv4
-    clamp and saves no clip bit-masks, and the fused native shared expert stays
-    SwiGLU-only (use the framework shared path).
+    clamp and saves no clip bit-masks, in the routed and fused native shared
+    experts alike (the framework callable shared path keeps its SwiGLU clamp
+    contract).
     """
     # SiTU-GLU rides the W8A8 training path only; every other combination
     # keeps the original beta-scope error.

@@ -523,6 +523,11 @@ class W8A8Function(torch.autograd.Function):
         # never come from the caller at backward time.
         ctx.activation = activation
         ctx.beta2 = beta2
+        # Shared saved-state plumbing normalizes limit to 0 for SiTU-GLU: the
+        # SwiGLU clip-mask planes are family-specific, and both the kernels and
+        # the harness size/decode the shared state from this value. The betas
+        # travel through ctx.activation/ctx.beta2 instead.
+        ctx.shared_limit = limit if activation == "swiglu" else 0.0
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
         capture = getattr(owner, "_timer_capture", None)
@@ -533,9 +538,10 @@ class W8A8Function(torch.autograd.Function):
         external_forward = getattr(owner, "shared_forward", None)
         finish_forward = None
         if sw1 is not None and external_forward is not None:
-            finish_forward = start_shared_forward(external_forward, x, sw1, sw2, owner.save_shared_gate_up, limit)
+            finish_forward = start_shared_forward(external_forward, x, sw1, sw2, owner.save_shared_gate_up,
+                                                  ctx.shared_limit)
         shared = () if sw1 is None or finish_forward is not None else _shared_forward_inputs(
-            x, sw1, sw2, owner, prepared_shared, owner.shared_gmm1_save_type, limit
+            x, sw1, sw2, owner, prepared_shared, owner.shared_gmm1_save_type, ctx.shared_limit
         )
         ctx.shared_backward = getattr(owner, "shared_backward", None)
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
@@ -560,7 +566,7 @@ class W8A8Function(torch.autograd.Function):
         )
         if finish_forward is not None:
             shared_z = finish_shared_forward(
-                finish_forward, out, sw2.numel() // x.shape[-1], owner.shared_gmm1_save_type, limit
+                finish_forward, out, sw2.numel() // x.shape[-1], owner.shared_gmm1_save_type, ctx.shared_limit
             )
         if capture is not None:
             capture.forward = state.timer
@@ -633,8 +639,10 @@ class W8A8Function(torch.autograd.Function):
         source = dispatch if shared_x is None else shared_x
         finish_shared = None
         if sw1 is not None and ctx.shared_backward is not None:
-            external_z = callback_gate_up(shared_z, source.shape[0], ctx.limit)
-            finish_shared = ctx.shared_backward(source, sw1, sw2, external_z, dy, ctx.limit)
+            # The compressed-state mask planes are SwiGLU-only; SiTU-GLU state
+            # decodes without them (ctx.shared_limit is 0 for that family).
+            external_z = callback_gate_up(shared_z, source.shape[0], ctx.shared_limit)
+            finish_shared = ctx.shared_backward(source, sw1, sw2, external_z, dy, ctx.shared_limit)
         capture = ctx.capture
         runtime = owner._runtime
         destinations = ctx.weight_grad_out
@@ -892,9 +900,11 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             )
         else:
             provider = getattr(buffer, "shared_forward", None)
+            # SiTU-GLU shared plumbing takes 0 in the SwiGLU clamp slot.
+            shared_limit = limit if activation_name == "swiglu" else 0.0
             finish = None
             if sw1 is not None and provider is not None:
-                finish = start_shared_forward(provider, x, sw1, sw2, False, limit)
+                finish = start_shared_forward(provider, x, sw1, sw2, False, shared_limit)
             shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer, prepared_shared)
             state, _, _ = _launch_forward(
                 buffer, x, ids, p, w1, w2, y, limit, "none", False, False, shared_inputs, prepared, legacy,
@@ -902,7 +912,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             )
             counts = state.counts
             if finish is not None:
-                finish_shared_forward(finish, y, sw2.numel() // x.shape[-1], "none", limit)
+                finish_shared_forward(finish, y, sw2.numel() // x.shape[-1], "none", shared_limit)
         if stats is not None:
             stats.add_(counts)
             stats.record_stream(caller)

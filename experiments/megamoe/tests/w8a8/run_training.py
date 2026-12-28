@@ -124,8 +124,11 @@ def arguments():
     if args.activation == "situglu":
         if args.swiglu_limit:
             parser.error("--swiglu-limit applies to SwiGLU only; SiTU-GLU takes --act-betas")
-        if args.shared_expert != "off":
-            parser.error("SiTU-GLU requires --shared-expert off: the fused native shared expert is SwiGLU-only")
+        # The fused native shared expert is SiTU-GLU capable. The framework
+        # callable shared path (shared_forward/shared_backward callbacks) keeps
+        # its SwiGLU clamp contract and stays out of scope here.
+        if args.shared_expert == "separate":
+            parser.error("SiTU-GLU supports --shared-expert fused; the separate framework path is SwiGLU-only")
     args.save_shared_gate_up = args.shared_gmm1_save_type != "none"
     if args.shared_expert == "separate" and args.shared_backward == "framework" and args.shared_gmm1_save_type == "mxfp8":
         parser.error("Use an operator-managed shared forward or backward to test shared MXFP8 saving")
@@ -313,7 +316,7 @@ def main():
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
     from experiments.megamoe.tests.w8a8.training_reference import (
-        SharedMXLinear, run_reference, run_shared_mx_reference, weight_quantizer,
+        SharedMXLinear, run_reference, run_shared_mx_reference, situ_shared_activation, weight_quantizer,
     )
     from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, aligned_native_launches, grouped_samples
     from experiments.megamoe.tests.w8a8.block_weights import BlockWeights
@@ -411,9 +414,15 @@ def main():
             replay_stream = torch.npu.Stream()
             rebuild, _ = make_rebuilder(group, x, ids, p, args.expert_per_rank, dispatch_bf16=args.dispatch_bf16)
 
+        situ_betas = tuple(float(v) for v in args.act_betas) if args.activation == "situglu" else None
+        ref_limit = 0.0 if situ_betas is not None else args.swiglu_limit
+
         def activate(gate, up, limit=args.swiglu_limit):
             import torch_npu
 
+            if situ_betas is not None:
+                # FP32-through SiTU-GLU; callers round the product themselves.
+                return situ_shared_activation(gate, up, situ_betas)
             if args.shared_activation == "fsdpturbo-clipped" and limit > 0:
                 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 
@@ -660,16 +669,19 @@ def main():
                 if operator_shared and args.shared_precision == "bf16":
                     sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(
                         local_x, *shared_weights, local_dy,
-                        lambda g, u: shared_bf16_activation(g, u, args.swiglu_limit, w8a8=True),
-                        save_mode=args.shared_gmm1_save_type, limit=args.swiglu_limit,
+                        (lambda g, u: situ_shared_activation(g, u, situ_betas)) if situ_betas is not None
+                        else (lambda g, u: shared_bf16_activation(g, u, args.swiglu_limit, w8a8=True)),
+                        save_mode=args.shared_gmm1_save_type, limit=ref_limit,
                     )
                 elif operator_shared:
                     sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
-                        local_x, *shared_weights, local_dy, args.swiglu_limit,
+                        local_x, *shared_weights, local_dy, ref_limit,
                         weight_quant=reference_weight_quant,
                         weight_grad_dtype=grad_dtype if fused_shared else torch.bfloat16,
-                        forward_activation=activate if external_forward else None,
-                        backward_activation=None if fused_shared else activate,
+                        # SiTU-GLU has no CANN anchor: the fused reference also
+                        # differentiates through the FP32 callable.
+                        forward_activation=activate if (external_forward or situ_betas is not None) else None,
+                        backward_activation=activate if (not fused_shared or situ_betas is not None) else None,
                         save_mode=args.shared_gmm1_save_type,
                         dx_mode=dx_mode,
                     )

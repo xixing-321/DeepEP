@@ -286,6 +286,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     // limit is the family-overloaded beta1 slot, mirroring training_forward.
     const auto act = ResolveQuantizedActivation(activation, limit, activation_beta2);
     const bool swiglu_family = act.act_mode == static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::SWIGLU);
+    const bool situ = !swiglu_family;
     TORCH_CHECK(generation_ < (1U << 31) - 1U, "W8A8 backward generation exhausted");
     const auto p_type = packed_p.scalar_type();
     TORCH_CHECK(p_type == torch::kFloat32 || p_type == torch::kBFloat16, "Invalid W8A8 route weight dtype");
@@ -377,11 +378,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.fp32WeightGrad = fp32_weight_grad;
     a.rowMajorRecomputeWeight = rowMajorRecompute;
     const auto replaySourceX = source_replay && recompute_shared ? reinterpret_cast<uint64_t>(dispatch.data_ptr()) : 0;
-    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad,
-                           true, !dispatch_bf16, replaySourceX);
-    TORCH_CHECK(swiglu_family || !local.args.f,
-                "SiTU-GLU requires the framework shared path (sym_buffer.shared_forward/shared_backward); "
-                "the fused native shared expert is SwiGLU-only");
+    // SiTU-GLU normalizes the shared expert's limit to 0 (no SwiGLU clip
+    // masks in the saved state) and carries the softcap betas explicitly.
+    SharedBF16Launch local(shared, dy, situ ? 0.0F : static_cast<float>(limit), inputs, true, recompute_shared,
+                           platform_.aic, fp32_weight_grad, true, !dispatch_bf16, replaySourceX,
+                           situ, act.beta_gate, act.beta_up);
     a.shared = local.args;
     if (has_grad_out || !shared.empty()) {
         std::array<const torch::Tensor*, 4> outputs{&dw1, &dw2};

@@ -397,10 +397,10 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         c10_npu::NPUCachingAllocator::recordStream(context_.storage().data_ptr(), stream);
         c10_npu::NPUCachingAllocator::recordStream(workspace_.storage().data_ptr(), stream);
     }
-    SharedBF16Launch local(shared, x, limit, inputs, false, false, platform_.block_dim);
-    TORCH_CHECK(!situ || !local.args.f,
-                "SiTU-GLU requires the framework shared path (sym_buffer.shared_forward/shared_backward); "
-                "the fused native shared expert is SwiGLU-only");
+    // SiTU-GLU normalizes the shared expert's limit to 0 (no SwiGLU clip
+    // masks in the saved state) and carries the softcap betas explicitly.
+    SharedBF16Launch local(shared, x, situ ? 0.0F : static_cast<float>(limit), inputs, false, false,
+                           platform_.block_dim, false, false, false, 0, situ, act.beta_gate, act.beta_up);
     if (save_dispatched_x && dispatch_bf16) {
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);

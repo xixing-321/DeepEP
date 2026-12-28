@@ -189,3 +189,31 @@ class TestSavedPlaneGate:
         planes = _saved_gate_up_planes(self._raw(self._width(situ=True)), 8, self.FFN, 4.0, situ=True)
         assert len(planes) == 4
         assert not any(p.dtype == torch.uint8 and p.dim() == 2 and p.shape[1] == self.FFN // 8 for p in planes)
+
+
+class TestSharedSavedStateContract:
+    """The fused shared expert's persisted state sizes from the normalized
+    SwiGLU clamp slot: SiTU-GLU callers pass 0 there (betas travel separately),
+    so its byte layout never reserves the three clip-mask planes either."""
+
+    ROWS, FFN = 32, 128
+
+    def _bytes(self, limit):
+        from deep_ep_experimental.megamoe._gate_up import shared_buffer
+
+        x = torch.empty((self.ROWS, 64), dtype=torch.bfloat16)
+        state = shared_buffer(x, self.FFN, "mxfp8", limit)
+        size = self.ROWS * self.FFN
+        # Gate, Up, two E8M0 scale planes, plus the three clip masks only when
+        # the (normalized) limit is truthy.
+        expected = 2 * size + 2 * (size // 32) + (3 * (size // 8) if limit else 0)
+        assert state.numel() == expected
+        return state
+
+    def test_situ_shared_state_has_no_mask_planes(self):
+        # beta_gate > 0 reaches the shared helpers as 0 (ctx.shared_limit).
+        self._bytes(0.0)
+
+    def test_swiglu_shared_state_keeps_masks(self):
+        self._bytes(4.0)
+
