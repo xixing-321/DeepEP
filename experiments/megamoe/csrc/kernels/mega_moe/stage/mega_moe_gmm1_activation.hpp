@@ -1144,9 +1144,17 @@ __aicore__ inline void RunGmm1Generic(
         config.aRowPitch = params.workspaceInfo.dispatchRowPitch;
     }
 
-    GmmKernel::BlockScheduler scheduler({config.m, config.schedulerN, config.k},
-                                        GmmKernel::BlockScheduler::Params{Te::MakeCoord(
-                                            static_cast<int64_t>(config.tileM), static_cast<int64_t>(L1_TILE_N))});
+    bool nMajorGmm1 = false;
+    if constexpr (TopkWeightsPrefetch && !IsShared && IsWaveFlagGrained) {
+        const uint32_t mTiles = CeilDiv(config.m, config.tileM);
+        const uint32_t nTiles = CeilDiv(config.schedulerN, L1_TILE_N);
+        const uint32_t epWorld = params.tilingData ? params.tilingData->epWorldSize : 8U;
+        nMajorGmm1 = (epWorld > 4U && mTiles >= 12U && mTiles > nTiles) || (epWorld <= 4U && config.k >= 5120U);
+    }
+    GmmKernel::Gmm1BlockScheduler scheduler({config.m, config.schedulerN, config.k},
+                                            GmmKernel::Gmm1BlockScheduler::Params{Te::MakeCoord(
+                                                static_cast<int64_t>(config.tileM), static_cast<int64_t>(L1_TILE_N)),
+                                                nMajorGmm1});
     uint32_t tileNum = scheduler.GetTileNum();
 
     if (GetSubBlockIdx() != 0) {

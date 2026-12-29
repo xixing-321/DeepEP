@@ -123,7 +123,8 @@ __aicore__ inline void MXMatmul(MegaMoeTrainW8A8::KernelGemm& gemm, SharedMXPair
 
 template <bool Rebuild = false>
 __aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource,
-                                   uint32_t xRowBytes = 0)
+                                   uint32_t xRowBytes = 0, __gm__ int32_t* xReady = nullptr,
+                                   uint32_t xProducers = 0U)
 {
     if (s.mxX.data) {
         MegaMoeTrainW8A8::KernelGemm gemm(resource);
@@ -149,18 +150,37 @@ __aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resou
         const auto p0 = params(s.mxW1, s.gateUp);
         const auto w1 = Offset(s.mxW1, uint64_t(s.f) * s.h);
         const auto p1 = params(w1, s.gateUp + uint64_t(s.m) * s.f * 2U);
+        uint32_t waitedRow = 0U;
+        if (xReady != nullptr && GetBlockIdx() < totalTiles &&
+            (!Rebuild || GetBlockIdx() < sideTiles || GetBlockIdx() >= upBase)) {
+            const bool fs1 = GetBlockIdx() >= upBase;
+            const uint32_t frem = fs1 ? (GetBlockIdx() - upBase) : GetBlockIdx();
+            // W1 is immutable; prefetch B while AIVs quantize the first M-groups.
+            gemm.PrefetchNext(fs1 ? p1 : p0, frem, frem / nTiles, frem % nTiles, false, true, false);
+        }
         for (uint32_t job = GetBlockIdx(); job < totalTiles; job += GetBlockNum()) {
             if constexpr (Rebuild) {
                 if (job >= sideTiles && job < upBase) continue;
             }
             const bool s1 = job >= upBase;
             const uint32_t rem = s1 ? (job - upBase) : job;
-            gemm.Run(s1 ? p1 : p0, rem, rem / nTiles, rem % nTiles, 0xffffffffU, false, false, true);
+            const uint32_t row = rem / nTiles;
+            const uint32_t col = rem % nTiles;
+            if (xReady != nullptr && row >= waitedRow) {
+                for (uint32_t r = waitedRow; r <= row; ++r) {
+                    MegaMoeImpl::WaitUntilGmFlagAtLeast(xReady + r * MegaMoeImpl::INT_CACHELINE,
+                                                        static_cast<int32_t>(xProducers));
+                }
+                waitedRow = row + 1U;
+            }
+            gemm.Run(s1 ? p1 : p0, rem, row, col, 0xffffffffU, false, false, true);
             const uint32_t next = job + GetBlockNum();
             if (next < totalTiles && (!Rebuild || next < sideTiles || next >= upBase)) {
                 const bool ns1 = next >= upBase;
                 const uint32_t nrem = ns1 ? (next - upBase) : next;
-                gemm.PrefetchNext(ns1 ? p1 : p0, nrem, nrem / nTiles, nrem % nTiles, false, true, true);
+                const uint32_t nrow = nrem / nTiles;
+                gemm.PrefetchNext(ns1 ? p1 : p0, nrem, nrow, nrem % nTiles, false, true,
+                                  xReady == nullptr || nrow < waitedRow);
             }
         }
         return;
@@ -247,6 +267,71 @@ __aicore__ inline void QuantizeFeatures(uint64_t src, SharedMXPair dst, uint32_t
         quant.QuantizeOne(ub, reinterpret_cast<GM_ADDR>(dst.data), reinterpret_cast<GM_ADDR>(dst.scale), tail, tail,
                           offset, true);
     }
+    PipeBarrier<PIPE_ALL>();
+}
+
+// M-group-strided packet quantization: all 64 AIVs quantize 4 rows of group 0
+// first so AIC Shared dHp wakes up after 1/G of PublishDy.
+__aicore__ inline void QuantizeFeaturesStrided(uint64_t src, SharedMXPair dst, uint32_t rows, uint32_t width,
+                                               uint32_t worker, uint32_t workers, uint32_t packetBytes,
+                                               __gm__ int32_t* readyBase)
+{
+    using Layout = MegaMoeTrainW8A8::SavedGateUpQuantUbLayout;
+    constexpr uint32_t kBatch = 4U;
+    const uint32_t groups = rows / 256U;
+    MegaMoeTrainW8A8Vec::TrainMxQuant quant;
+    auto srcGm = Plane(src);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
+    auto issueIn = [&](uint32_t g, uint32_t slot) __aicore__ {
+        const uint64_t row = uint64_t(g) * 256U + uint64_t(worker) * kBatch;
+        const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+        LocalTensor<bfloat16_t> buf{TPosition::VECIN, slot * Layout::kElements * uint32_t(sizeof(bfloat16_t)),
+                                    Layout::kElements};
+        WaitFlag<HardEvent::V_MTE2>(ev);
+        DataCopy(buf, srcGm[row * width], kBatch * width);
+        SetFlag<HardEvent::MTE2_V>(ev);
+    };
+    issueIn(0U, 0U);
+    uint32_t slot = 0U;
+    bool hasPendingPub = false;
+    uint32_t pendingGroup = 0U;
+    uint32_t pubSlot = 0U;
+    auto retirePub = [&]() __aicore__ {
+        if (!hasPendingPub) return;
+        WaitFlag<HardEvent::MTE3_S>(pubSlot ? EVENT_ID7 : EVENT_ID6);
+        AscendC::AtomicAdd(readyBase + pendingGroup * MegaMoeImpl::INT_CACHELINE, int32_t(1));
+        hasPendingPub = false;
+    };
+    for (uint32_t g = 0U; g < groups; ++g, slot ^= 1U) {
+        if (g + 1U < groups) issueIn(g + 1U, slot ^ 1U);
+        const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+        const uint64_t row = uint64_t(g) * 256U + uint64_t(worker) * kBatch;
+        LocalTensor<bfloat16_t> buf{TPosition::VECIN, slot * Layout::kElements * uint32_t(sizeof(bfloat16_t)),
+                                    Layout::kElements};
+        WaitFlag<HardEvent::MTE2_V>(ev);
+        quant.QuantizeTileSlot<true>(slot, buf, reinterpret_cast<GM_ADDR>(dst.data),
+                                     reinterpret_cast<GM_ADDR>(dst.scale), kBatch, width, packetBytes,
+                                     row * packetBytes, true);
+        SetFlag<HardEvent::V_MTE2>(ev);
+        if (g == 0U) {
+            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID6>();
+            AscendC::AtomicAdd(readyBase, int32_t(1));
+        } else {
+            retirePub();
+            pubSlot ^= 1U;
+            SetFlag<HardEvent::MTE3_S>(pubSlot ? EVENT_ID7 : EVENT_ID6);
+            pendingGroup = g;
+            hasPendingPub = true;
+        }
+    }
+    retirePub();
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID3);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
     PipeBarrier<PIPE_ALL>();
 }
 
@@ -503,14 +588,9 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
                 Reg::Muls(t, gf, -1.0f, mask);
                 Reg::Exp(t, t, mask);
                 Reg::Adds(t, t, 1.0f, mask);
-                if (clipped) {
-                    Reg::Adds(uf, uf, 0.0f, mask);
-                    Reg::Div(sig, one, t, mask);
-                    Reg::Div(silu, gf, t, mask);
-                } else {
-                    Reg::Div(sig, one, t, mask);
-                    Reg::Div(silu, gf, t, mask);
-                }
+                // Single-Div L_arith optimization (fp_reassoc_tol): silu = gf * sig.
+                Reg::Div(sig, one, t, mask);
+                Reg::Mul(silu, gf, sig, mask);
                 Reg::Mul(t, silu, uf, mask);
                 Reg::Cast<bfloat16_t, float, toBF>(tmp, t, mask);
                 Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(z + off, tmp, mask);
@@ -549,9 +629,15 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
         if (i + 2U * block < stop) issueLoad(i + 2U * block, slot);
         SetFlag<HardEvent::V_MTE3>(ev);
         WaitFlag<HardEvent::V_MTE3>(ev);
-        DataCopy(Plane(s.activation)[i], act, count);
-        DataCopy(Plane(s.dz)[i], dg, count);
-        DataCopy(Plane(s.dz)[size + i], du, count);
+        if (size * 6ULL <= 38ULL * 1024ULL * 1024ULL) {
+            DataCopy(Plane<true>(s.activation)[i], act, count);
+            DataCopy(Plane<true>(s.dz)[i], dg, count);
+            DataCopy(Plane<true>(s.dz)[size + i], du, count);
+        } else {
+            DataCopy(Plane(s.activation)[i], act, count);
+            DataCopy(Plane(s.dz)[i], dg, count);
+            DataCopy(Plane(s.dz)[size + i], du, count);
+        }
         SetFlag<HardEvent::MTE3_V>(ev);
         // Quantize dg and du directly from UB without re-reading s.dz from GM.
         const uint16_t qRows = static_cast<uint16_t>(count / 256U);
@@ -709,11 +795,13 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
             reinterpret_cast<GM_ADDR>(s.dw1), 2U * s.f, s.h, pad);
         const uint32_t dw1Tiles = ((2U * s.f + 255U) / 256U) * ((s.h + 255U) / 256U);
         uint32_t tail = 0U;
+        uint32_t factor = 2U;
         if (DxAlreadyComputed && s.fp32WeightGrad && ((s.h | s.f) & 255U) == 0U) {
-            tail = MegaMoeTrainW8A8::SharedDw1SplitTail(dw2Tiles, dw1Tiles, w);
+            factor = MegaMoeTrainW8A8::SharedDw1SplitFactor(dw2Tiles, dw1Tiles, w);
+            tail = factor > 1U ? ((dw2Tiles + dw1Tiles) % w) : 0U;
         }
         gemm.RunWeight(dw1Params, s.transposeWeightGrad, s.fp32WeightGrad, firstDw1,
-                       dw1Tiles + tail, dw1Tiles - tail);
+                       dw1Tiles + tail * (factor - 1U), tail ? (dw1Tiles - tail) : 0xffffffffU, factor);
     }
     for (uint32_t i = 0; i < 2; ++i) {
         uint64_t wf = uint64_t(i) * s.h * s.f;

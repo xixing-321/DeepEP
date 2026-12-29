@@ -158,7 +158,8 @@ public:
                                uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                uint32_t lastJob = 0xffffffffU, bool weightOrder = false,
                                bool syncEnd = true, bool cacheScaleB = false,
-                               MxKSegment segment = MxKSegment::Complete, uint32_t firstSplit = 0xffffffffU)
+                               MxKSegment segment = MxKSegment::Complete, uint32_t firstSplit = 0xffffffffU,
+                               uint32_t splitFactor = 2U, uint32_t explicitHalfN = 0U)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -203,9 +204,10 @@ public:
         const uint32_t end =
             lastJob != 0xffffffffU ? lastJob : (singleJob == 0xffffffffU ? scheduler.GetCoreLoops() : singleJob + 1);
         for (uint32_t job = first; job < end; job += AscendC::GetBlockNum()) {
-            // A split weight-gradient tail gives two consecutive owners to each logical tile.
+            // A split weight-gradient tail assigns 2 (256x128) or 4 (128x128) owners to each logical tile.
             const bool split = job >= firstSplit;
-            const uint32_t logical = split ? firstSplit + (job - firstSplit) / 2U : job;
+            const uint32_t sub = split ? ((job - firstSplit) % splitFactor) : 0U;
+            const uint32_t logical = split ? firstSplit + (job - firstSplit) / splitFactor : job;
             auto coord = explicitM == 0xffffffffU
                              ? (weightOrder ? WeightBlockCoord(p.problemShape, logical) : scheduler.GetBlockCoord(logical))
                              : Catlass::GemmCoord{explicitM, explicitN, 0};
@@ -216,19 +218,26 @@ public:
                 coord = Catlass::GemmCoord{coord.n(), coord.m(), coord.k()};
                 shape = Catlass::GemmCoord{shape.n(), shape.m(), shape.k()};
             }
-            // Split physical N after the optional operand swap. Both halves retain full K.
-            const uint32_t col = coord.n() * 256U + (split ? ((job - firstSplit) & 1U) * 128U : 0U);
-            if (split) shape = Catlass::GemmCoord{shape.m(), 128U, shape.k()};
-            auto av = tla::GetTile(a, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k()));
+            const bool quad = split && splitFactor == 4U;
+            const uint32_t row = coord.m() * 256U + (quad ? ((sub >> 1U) * 128U) : 0U);
+            const uint32_t col =
+                coord.n() * 256U +
+                (split ? ((sub & 1U) * 128U) : (explicitHalfN ? ((explicitHalfN - 1U) * 128U) : 0U));
+            if (split) {
+                shape = Catlass::GemmCoord{quad ? 128U : shape.m(), 128U, shape.k()};
+            } else if (explicitHalfN) {
+                shape = Catlass::GemmCoord{shape.m(), 128U, shape.k()};
+            }
+            auto av = tla::GetTile(a, tla::MakeCoord(row, 0U), tla::MakeShape(shape.m(), shape.k()));
             auto bv = tla::GetTile(b, tla::MakeCoord(0U, col), tla::MakeShape(shape.k(), shape.n()));
-            auto avs = tla::GetTile(as, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k() / 32));
+            auto avs = tla::GetTile(as, tla::MakeCoord(row, 0U), tla::MakeShape(shape.m(), shape.k() / 32));
             auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, col), tla::MakeShape(shape.k() / 32, shape.n()));
-            auto cv =
-                tla::GetTile(c, tla::MakeCoord(coord.m() * 256, col), tla::MakeShape(shape.m(), shape.n()));
+            auto cv = tla::GetTile(c, tla::MakeCoord(row, col), tla::MakeShape(shape.m(), shape.n()));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-            if constexpr (std::is_same_v<Result, float>) {
-                // Check physical M/N after transposition and any dW tail split.
-                if (weightOrder && segment == MxKSegment::Complete &&
+            if constexpr (std::is_same_v<typename Copy::LayoutTagL1A, Catlass::layout::zN> &&
+                          std::is_same_v<typename Copy::LayoutTagL1B, Catlass::layout::nZ>) {
+                // Enable Dual-N L0C FIX overlap on both FP32 dW and BF16 dHp/dX/Shared tiles!
+                if (segment == MxKSegment::Complete &&
                     UseDualNWeightTile(shape.m(), shape.n(), shape.k())) {
                     mm.template operator()<true>(av, bv, cv, shape, avs, bvs, {}, segment);
                 } else {
@@ -265,15 +274,16 @@ public:
         if (singleJob == 0xffffffffU && syncEnd) AscendC::PipeBarrier<PIPE_ALL>();
     }
     __aicore__ inline void RunWeight(const Params& p, bool transposed, bool fp32, uint32_t job = 0xffffffffU,
-                                     uint32_t lastJob = 0xffffffffU, uint32_t firstSplit = 0xffffffffU)
+                                     uint32_t lastJob = 0xffffffffU, uint32_t firstSplit = 0xffffffffU,
+                                     uint32_t splitFactor = 2U)
     {
         if (fp32) {
             if (transposed) {
                 Run<true, float>(p, job, 0xffffffffU, 0, lastJob, true, false, false,
-                                 MxKSegment::Complete, firstSplit);
+                                 MxKSegment::Complete, firstSplit, splitFactor);
             } else {
                 Run<false, float>(p, job, 0xffffffffU, 0, lastJob, true, false, false,
-                                  MxKSegment::Complete, firstSplit);
+                                  MxKSegment::Complete, firstSplit, splitFactor);
             }
         } else if (transposed) {
             Run<true>(p, job, 0xffffffffU, 0, lastJob, true, false, false);
@@ -290,6 +300,116 @@ public:
         const uint32_t jobs = ((p.problemShape.m() + 255) / 256) * ((p.problemShape.n() + 255) / 256);
         RunWeight(p, transposed, fp32, first, jobs);
     }
+    template <bool TransposeWeightGrad = false, class Result = Output>
+    __aicore__ inline void RunDynamicImpl(const Params& p, __gm__ int32_t* cursor,
+                                          uint32_t firstSplit = 0xffffffffU, uint32_t splitFactor = 2U)
+    {
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        AscendC::GlobalTensor<Data> ga, gb;
+        AscendC::GlobalTensor<Scale> sa, sb;
+        AscendC::GlobalTensor<Result> gc;
+        ga.SetGlobalBuffer((__gm__ Data*)(TransposeWeightGrad ? p.ptrB : p.ptrA));
+        gb.SetGlobalBuffer((__gm__ Data*)(TransposeWeightGrad ? p.ptrA : p.ptrB));
+        sa.SetGlobalBuffer((__gm__ Scale*)(TransposeWeightGrad ? p.ptrMxScaleB : p.ptrMxScaleA));
+        sb.SetGlobalBuffer((__gm__ Scale*)(TransposeWeightGrad ? p.ptrMxScaleA : p.ptrMxScaleB));
+        gc.SetGlobalBuffer((__gm__ Result*)p.ptrC);
+        ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sa.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        const uint32_t m = p.problemShape.m(), n = p.problemShape.n();
+        const uint32_t pitch = tla::get<0>(p.layoutA.stride());
+        const uint32_t sk = (pitch + 63U) / 64U * 2U;
+        auto a = tla::MakeTensor(ga, TransposeWeightGrad ? tla::MakeLayout<Data, Row>(n, pitch) : p.layoutA,
+                                 Catlass::Arch::PositionGM{});
+        auto b = tla::MakeTensor(gb, TransposeWeightGrad ? tla::MakeLayout<Data, BLayout>(pitch, m) : p.layoutB,
+                                 Catlass::Arch::PositionGM{});
+        auto as = tla::MakeTensor(
+            sa, TransposeWeightGrad ? tla::MakeMxScaleLayout<Scale, Row, false>(n, sk) : p.layoutMxScaleA,
+            Catlass::Arch::PositionGM{});
+        auto bs = tla::MakeTensor(
+            sb, TransposeWeightGrad ? tla::MakeMxScaleLayout<Scale, BLayout, true>(sk, m) : p.layoutMxScaleB,
+            Catlass::Arch::PositionGM{});
+        auto c = tla::MakeTensor(gc,
+                                 tla::MakeLayout<Result, Row>(TransposeWeightGrad ? n : m, TransposeWeightGrad ? m : n),
+                                 Catlass::Arch::PositionGM{});
+        Scheduler scheduler(p.problemShape, Catlass::MatrixCoord{256U, 256U});
+        const uint32_t jobs = scheduler.GetCoreLoops();
+        const uint32_t totalJobs = firstSplit < jobs ? jobs + (jobs - firstSplit) * (splitFactor - 1U) : jobs;
+        uint32_t job = static_cast<uint32_t>(AscendC::AtomicAdd(cursor, int32_t(1)));
+        while (job < totalJobs) {
+            const bool split = job >= firstSplit;
+            const uint32_t sub = split ? ((job - firstSplit) % splitFactor) : 0U;
+            const uint32_t logical = split ? firstSplit + (job - firstSplit) / splitFactor : job;
+            auto coord = WeightBlockCoord(p.problemShape, logical);
+            auto shape = scheduler.GetActualBlockShape(coord);
+            if constexpr (TransposeWeightGrad) {
+                coord = Catlass::GemmCoord{coord.n(), coord.m(), coord.k()};
+                shape = Catlass::GemmCoord{shape.n(), shape.m(), shape.k()};
+            }
+            const bool quad = split && splitFactor == 4U;
+            const uint32_t row = coord.m() * 256U + (quad ? ((sub >> 1U) * 128U) : 0U);
+            const uint32_t col = coord.n() * 256U + (split ? ((sub & 1U) * 128U) : 0U);
+            if (split) shape = Catlass::GemmCoord{quad ? 128U : shape.m(), 128U, shape.k()};
+            auto av = tla::GetTile(a, tla::MakeCoord(row, 0U), tla::MakeShape(shape.m(), shape.k()));
+            auto bv = tla::GetTile(b, tla::MakeCoord(0U, col), tla::MakeShape(shape.k(), shape.n()));
+            auto avs = tla::GetTile(as, tla::MakeCoord(row, 0U), tla::MakeShape(shape.m(), shape.k() / 32));
+            auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, col), tla::MakeShape(shape.k() / 32, shape.n()));
+            auto cv = tla::GetTile(c, tla::MakeCoord(row, col), tla::MakeShape(shape.m(), shape.n()));
+            if constexpr (std::is_same_v<Result, float>) {
+                if (UseDualNWeightTile(shape.m(), shape.n(), shape.k())) {
+                    mm.template operator()<true>(av, bv, cv, shape, avs, bvs, {}, MxKSegment::Complete);
+                } else {
+                    mm(av, bv, cv, shape, avs, bvs, {}, MxKSegment::Complete);
+                }
+            } else {
+                mm(av, bv, cv, shape, avs, bvs, {}, MxKSegment::Complete);
+            }
+            const uint32_t nextJob = static_cast<uint32_t>(AscendC::AtomicAdd(cursor, int32_t(1)));
+            if (nextJob < totalJobs && nextJob < firstSplit) {
+                auto ncoord = WeightBlockCoord(p.problemShape, nextJob);
+                auto nshape = scheduler.GetActualBlockShape(ncoord);
+                if constexpr (TransposeWeightGrad) {
+                    ncoord = Catlass::GemmCoord{ncoord.n(), ncoord.m(), ncoord.k()};
+                    nshape = Catlass::GemmCoord{nshape.n(), nshape.m(), nshape.k()};
+                }
+                if (nshape.n() == 256U && nshape.k() >= 64U && (nshape.k() % 64U) == 0U) {
+                    auto nav = tla::GetTile(a, tla::MakeCoord(ncoord.m() * 256, 0U),
+                                            tla::MakeShape(nshape.m(), nshape.k()));
+                    auto navs = tla::GetTile(as, tla::MakeCoord(ncoord.m() * 256, 0U),
+                                             tla::MakeShape(nshape.m(), nshape.k() / 32));
+                    auto nbv = tla::GetTile(b, tla::MakeCoord(0U, ncoord.n() * 256),
+                                            tla::MakeShape(nshape.k(), nshape.n()));
+                    auto nbvs = tla::GetTile(bs, tla::MakeCoord(0U, ncoord.n() * 256),
+                                             tla::MakeShape(nshape.k() / 32, nshape.n()));
+                    mm.PrefetchTile(nav, navs, nbv, nbvs, nshape.m(), nshape.n(), nshape.k());
+                }
+            }
+            job = nextJob;
+        }
+#else
+        (void)p; (void)cursor; (void)firstSplit;
+#endif
+    }
+    __aicore__ inline void RunWeightDynamic(const Params& p, __gm__ int32_t* cursor, bool transposed, bool fp32,
+                                            uint32_t firstSplit = 0xffffffffU, uint32_t splitFactor = 2U)
+    {
+        if (fp32) {
+            if (transposed) {
+                RunDynamicImpl<true, float>(p, cursor, firstSplit, splitFactor);
+            } else {
+                RunDynamicImpl<false, float>(p, cursor, firstSplit, splitFactor);
+            }
+        } else if (transposed) {
+            RunDynamicImpl<true>(p, cursor, firstSplit, splitFactor);
+        } else {
+            RunDynamicImpl<false>(p, cursor, firstSplit, splitFactor);
+        }
+    }
 };
 struct VectorNoGemm {
     __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
@@ -298,11 +418,14 @@ struct VectorNoGemm {
     template <bool TransposeWeightGrad = false, class Result = Output, class Params>
     __aicore__ inline void Run(const Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
                                uint32_t = 0xffffffffU, bool = false, bool = true, bool = false,
-                               MxKSegment = MxKSegment::Complete, uint32_t = 0xffffffffU) {}
+                               MxKSegment = MxKSegment::Complete, uint32_t = 0xffffffffU, uint32_t = 2U,
+                               uint32_t = 0U) {}
     __aicore__ inline void RunWeight(const Gemm::Params&, bool, bool, uint32_t = 0xffffffffU,
-                                     uint32_t = 0xffffffffU, uint32_t = 0xffffffffU) {}
+                                     uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 2U) {}
     __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool, bool) {}
     __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t, bool, bool) {}
+    __aicore__ inline void RunWeightDynamic(const Gemm::Params&, __gm__ int32_t*, bool, bool,
+                                            uint32_t = 0xffffffffU, uint32_t = 2U) {}
 };
 template <class BLayout>
 using KernelGemmFor = std::conditional_t<g_coreType == AscendC::AIC, FullKGemm<BLayout>, VectorNoGemm>;

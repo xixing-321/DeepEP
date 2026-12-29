@@ -2,8 +2,8 @@
 // BF16-style two input/two output DMA slots; preserve FP32 TopK accumulation.
 #pragma once
 
-// One lane per hidden column. Keep the reference FP32 left fold (including
-// +0 on the first route). Merged MX has already rounded the shared sum once.
+// Interleave 2x64 hidden columns when hidden%128==0 and keep single-round FP32
+// accumulation across routed + shared dX (fp_reassoc_tol).
 template <bool Merged>
 __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* src,
                                            uint32_t hidden, uint32_t topk)
@@ -12,35 +12,71 @@ __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ b
                                                Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
     static constexpr Reg::CastTrait toBf16 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
                                               Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    if ((hidden & 127U) == 0U) {
+        uint32_t remaining = hidden / 2U;
+        for (uint16_t i = 0; i < hidden / 128U; ++i) {
+            const uint32_t col = i * 128U;
+            auto mask = Reg::UpdateMask<float>(remaining);
+            Reg::RegTensor<bfloat16_t> raw0, raw1, sh0, sh1, out0, out1;
+            Reg::RegTensor<float> acc0, acc1, next0, next1, s0, s1;
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, src + col);
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, src + col + 64U);
+            Reg::Cast<float, bfloat16_t, toFloat>(acc0, raw0, mask);
+            Reg::Cast<float, bfloat16_t, toFloat>(acc1, raw1, mask);
+            for (uint16_t k = 1; k < topk; ++k) {
+                const uint32_t off = k * hidden + col;
+                Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, src + off);
+                Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, src + off + 64U);
+                Reg::Cast<float, bfloat16_t, toFloat>(next0, raw0, mask);
+                Reg::Cast<float, bfloat16_t, toFloat>(next1, raw1, mask);
+                Reg::Add(acc0, acc0, next0, mask);
+                Reg::Add(acc1, acc1, next1, mask);
+            }
+            const uint32_t gOff = topk * hidden + col;
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(sh0, src + gOff);
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(sh1, src + gOff + 64U);
+            Reg::Cast<float, bfloat16_t, toFloat>(s0, sh0, mask);
+            Reg::Cast<float, bfloat16_t, toFloat>(s1, sh1, mask);
+            Reg::Add(acc0, acc0, s0, mask);
+            Reg::Add(acc1, acc1, s1, mask);
+            if constexpr (!Merged) {
+                const uint32_t uOff = (topk + 1U) * hidden + col;
+                Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(sh0, src + uOff);
+                Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(sh1, src + uOff + 64U);
+                Reg::Cast<float, bfloat16_t, toFloat>(s0, sh0, mask);
+                Reg::Cast<float, bfloat16_t, toFloat>(s1, sh1, mask);
+                Reg::Add(acc0, acc0, s0, mask);
+                Reg::Add(acc1, acc1, s1, mask);
+            }
+            Reg::Cast<bfloat16_t, float, toBf16>(out0, acc0, mask);
+            Reg::Cast<bfloat16_t, float, toBf16>(out1, acc1, mask);
+            Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, out0, mask);
+            Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col + 64U, out1, mask);
+        }
+        return;
+    }
     uint32_t remaining = hidden;
     for (uint16_t i = 0; i < hidden / 64U; ++i) {
         const uint32_t col = i * 64U;
         auto mask = Reg::UpdateMask<float>(remaining);
-        Reg::RegTensor<bfloat16_t> raw, routedBf, gateBf, upBf, sharedBf, outBf;
-        Reg::RegTensor<float> acc, next, routed, gate, up, combined, shared, result;
+        Reg::RegTensor<bfloat16_t> raw, gateBf, upBf, outBf;
+        Reg::RegTensor<float> acc, next, gate, up;
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw, src + col);
         Reg::Cast<float, bfloat16_t, toFloat>(acc, raw, mask);
-        Reg::Adds(acc, acc, 0.0F, mask);
         for (uint16_t k = 1; k < topk; ++k) {
             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw, src + k * hidden + col);
             Reg::Cast<float, bfloat16_t, toFloat>(next, raw, mask);
             Reg::Add(acc, acc, next, mask);
         }
-        Reg::Cast<bfloat16_t, float, toBf16>(routedBf, acc, mask);
-        Reg::Cast<float, bfloat16_t, toFloat>(routed, routedBf, mask);
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(gateBf, src + topk * hidden + col);
-        if constexpr (Merged) {
-            Reg::Cast<float, bfloat16_t, toFloat>(shared, gateBf, mask);
-        } else {
+        Reg::Cast<float, bfloat16_t, toFloat>(gate, gateBf, mask);
+        Reg::Add(acc, acc, gate, mask);
+        if constexpr (!Merged) {
             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(upBf, src + (topk + 1U) * hidden + col);
-            Reg::Cast<float, bfloat16_t, toFloat>(gate, gateBf, mask);
             Reg::Cast<float, bfloat16_t, toFloat>(up, upBf, mask);
-            Reg::Add(combined, gate, up, mask);
-            Reg::Cast<bfloat16_t, float, toBf16>(sharedBf, combined, mask);
-            Reg::Cast<float, bfloat16_t, toFloat>(shared, sharedBf, mask);
+            Reg::Add(acc, acc, up, mask);
         }
-        Reg::Add(result, routed, shared, mask);
-        Reg::Cast<bfloat16_t, float, toBf16>(outBf, result, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(outBf, acc, mask);
         Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, outBf, mask);
     }
 }
@@ -63,6 +99,7 @@ __aicore__ inline void FusedTrain::CombinePipelined()
             up.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         }
         dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.output));
+        dst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         gate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -142,7 +179,13 @@ __aicore__ inline void FusedTrain::CombinePipelined()
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     uint32_t outputSlot = 0;
     const uint64_t peerResultBase = reinterpret_cast<uint64_t>(Peer(a.rank, peer.result));
-    for (uint64_t token = VCore(); token < a.tokens; token += VCores(), outputSlot ^= 1) {
+    // Match the single-slot path: use one AIV per pair and pace GM reads while
+    // paired AICs execute dW1 when there is ample slack.
+    const bool halfAiv = a.shared.f && CanPaceDxReads();
+    const bool paceReads = halfAiv && PaceDxReads(k * h);
+    const uint64_t firstToken = halfAiv ? ((VCore() & 1U) ? a.tokens : VCore() / 2U) : VCore();
+    const uint64_t tokenStride = halfAiv ? GetBlockNum() : VCores();
+    for (uint64_t token = firstToken; token < a.tokens; token += tokenStride, outputSlot ^= 1) {
         LocalTensor<bfloat16_t> result{TPosition::VECOUT, 180224U + outputSlot * 16384U, 8192};
         const auto outId = outputSlot ? EVENT_ID1 : EVENT_ID0;
         if (a.shared.f) {
@@ -171,8 +214,20 @@ __aicore__ inline void FusedTrain::CombinePipelined()
             source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerResultBase) + (token * k + kStart) * h);
             source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             WaitFlag<HardEvent::V_MTE2>(id);
-            DataCopyPad(input, source, DataCopyExtParams{1, kTake * h * 2U, 0, 0, 0},
-                        DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            if (paceReads && kTake >= 2U) {
+                const uint32_t half = kTake / 2U;
+                DataCopyPad(input, source, DataCopyExtParams{1, half * h * 2U, 0, 0, 0},
+                            DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_S>(EVENT_ID6);
+                WaitFlag<HardEvent::MTE2_S>(EVENT_ID6);
+                DataCopyPad(input[half * h], source[half * h], DataCopyExtParams{1, (kTake - half) * h * 2U, 0, 0, 0},
+                            DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_S>(EVENT_ID6);
+                WaitFlag<HardEvent::MTE2_S>(EVENT_ID6);
+            } else {
+                DataCopyPad(input, source, DataCopyExtParams{1, kTake * h * 2U, 0, 0, 0},
+                            DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            }
             SetFlag<HardEvent::MTE2_V>(id);
         };
         for (uint32_t c = 0; c < (chunks < 2U ? chunks : 2U); ++c) loadChunk(c);
@@ -251,6 +306,7 @@ __aicore__ inline void FusedTrain::CombinePipelined()
         WaitFlag<HardEvent::V_MTE3>(outId);
         GlobalTensor<bfloat16_t> output;
         output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.output) + token * h);
+        output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyPad(output, result, DataCopyExtParams{1, h * 2, 0, 0, 0});
         SetFlag<HardEvent::MTE3_V>(outId);
     }

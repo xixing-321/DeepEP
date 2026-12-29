@@ -591,7 +591,7 @@ __aicore__ inline void FusedTrain::TokenQuantRange(uint64_t source, uint64_t q, 
 
 __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width,
                                                   uint32_t worker, uint32_t workers, uint32_t rows, uint32_t firstRow,
-                                                  uint32_t paddedBefore, uint32_t pitch)
+                                                  uint32_t paddedBefore, uint32_t pitch, bool cacheSrc)
 {
     const uint32_t pad = (rows + 63) / 64 * 64;
     const uint32_t stride = pitch ? pitch : pad;
@@ -620,7 +620,7 @@ __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, u
         }
         GlobalTensor<uint16_t> src;
         src.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(source) + uint64_t(firstRow + token) * width + feature);
-        src.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        src.SetL2CacheHint(cacheSrc ? AscendC::CacheMode::CACHE_MODE_NORMAL : AscendC::CacheMode::CACHE_MODE_DISABLE);
         if (validRows) {
             DataCopyPad(
                 mat, src,

@@ -62,11 +62,7 @@ public:
           peer(args.world, args.maxTokens, args.hidden, args.topk, args.experts, args.topkWeightType)
     {
     }
-#if defined(DEEPEP_W8A8_BWD_RECOMPUTE)
 #define DEEPEP_W8A8_STAGE __attribute__((noinline))
-#else
-#define DEEPEP_W8A8_STAGE
-#endif
     __aicore__ DEEPEP_W8A8_STAGE inline void Backward();
 
 private:
@@ -96,6 +92,26 @@ private:
     {
         const uint32_t w = GetBlockNum();
         return (GetBlockIdx() + w - (offset % w)) % w;
+    }
+    __aicore__ inline uint32_t SharedEndOffset() const
+    {
+        const auto& s = a.shared;
+        if (!s.f || !s.mxDy.data || !HasSavedGateUp(a.saveMode)) return 0U;
+        const bool jointDw1 = s.transposeWeightGrad || (s.f % 256U == 0U);
+        if (!jointDw1) return 0U;
+        const uint32_t w = GetBlockNum();
+        const uint32_t shBase = ((((s.m + 255U) / 256U) * ((s.f + 255U) / 256U)) +
+                                 (((s.m + 255U) / 256U) * ((s.h + 255U) / 256U))) % w;
+        const uint32_t dw2Tiles = ((s.h + 255U) / 256U) * ((s.f + 255U) / 256U);
+        const uint32_t dw1Tiles = ((2U * s.f + 255U) / 256U) * ((s.h + 255U) / 256U);
+        const uint32_t dw1Base = (shBase + dw2Tiles) % w;
+        uint32_t tail = 0U;
+        uint32_t factor = 1U;
+        if (s.fp32WeightGrad && ((s.h | s.f) & 255U) == 0U) {
+            factor = SharedDw1SplitFactor(dw1Base, dw1Tiles, w);
+            tail = factor > 1U ? ((dw1Base + dw1Tiles) % w) : 0U;
+        }
+        return (dw1Base + dw1Tiles + tail * (factor - 1U)) % w;
     }
     __aicore__ inline uint32_t ActiveExpertsBefore(uint32_t e) const
     {
@@ -165,6 +181,23 @@ private:
             if (m) tiles += ((m + 255U) / 256U) * nTiles;
         }
         return RotatedStart(tiles);
+    }
+    template <uint32_t BandM = 4U>
+    __aicore__ inline void DxTileCoord(bool rowFirst, uint32_t mTiles, uint32_t nTiles, uint32_t job,
+                                       uint32_t& tileM, uint32_t& tileN) const
+    {
+        if (rowFirst) {
+            tileM = job / nTiles;
+            tileN = job % nTiles;
+            return;
+        }
+        const uint32_t bandSize = BandM * nTiles;
+        const uint32_t band = job / bandSize;
+        const uint32_t rem = job % bandSize;
+        const uint32_t bandRows = (band + 1U) * BandM <= mTiles ? BandM : (mTiles - band * BandM);
+        tileM = band * BandM + (rem % bandRows);
+        const uint32_t rawN = rem / bandRows;
+        tileN = (band & 1U) ? (nTiles - 1U - rawN) : rawN;
     }
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
@@ -325,6 +358,12 @@ private:
         return reinterpret_cast<__gm__ int32_t*>(a.shared.waveFlags) +
                (2U * ((a.shared.m + 255U) / 256U) + group) * MegaMoeImpl::INT_CACHELINE;
     }
+    __aicore__ inline bool UseStridedSharedDy() const
+    {
+        return a.shared.useRoutedQuantizedDy && !a.shared.waitSharedFeatures && !a.dispatchBf16 &&
+               a.dyRowBytes != 0U && VCores() == 64U && a.tokens > 0U && (a.tokens % 256U) == 0U &&
+               a.shared.m == a.tokens && a.hidden <= 8192U;
+    }
     __aicore__ DEEPEP_W8A8_STAGE inline void PublishDy();
     __aicore__ __attribute__((noinline)) inline void PublishSharedFeatures();
     static constexpr uint32_t kReplayBatchRows = 32;
@@ -355,9 +394,7 @@ private:
     static constexpr uint32_t kDxSlotBytes = 120U * 1024U;
     __aicore__ inline bool CanPaceDxReads() const
     {
-        return a.shared.f && a.shared.mxDy.data && a.fp32WeightGrad &&
-               a.hidden % 256U == 0U &&
-               (uint64_t(a.topk) + 2U) * a.hidden * sizeof(bfloat16_t) <= kDxSlotBytes;
+        return a.shared.f && a.shared.mxDy.data && a.fp32WeightGrad && a.hidden % 256U == 0U;
     }
     __aicore__ inline bool PaceDxReads(uint32_t routed) const;
     __aicore__ DEEPEP_W8A8_STAGE inline void CombinePipelined();
@@ -366,7 +403,7 @@ private:
                                       bool keepQuantSlots);
     __aicore__ inline void TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
                                           uint32_t workers, uint32_t rows, uint32_t firstRow, uint32_t paddedBefore,
-                                          uint32_t pitch = 0);
+                                          uint32_t pitch = 0, bool cacheSrc = false);
     __aicore__ DEEPEP_W8A8_STAGE inline void TokenQuantRange(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
                                            uint32_t workers, uint32_t e);
     __aicore__ inline void DecodeRange(uint64_t q, uint64_t scale, uint64_t out, uint32_t width, uint32_t worker,
@@ -558,16 +595,22 @@ __aicore__ inline void FusedTrain::PublishDy()
                                                     a.hidden, VCore(), VCores());
             }
         };
-        publish(a.x, peer.xq, a.dyRowBytes);
-        if (a.shared.useRoutedQuantizedDy && !a.shared.waitSharedFeatures) {
-            // QuantizeFeatures partitions either whole rows or 256-column tiles.
-            // Each M256 group contains at least VCores() tiles in both formats,
-            // so a producer touches groups [floor(i*G/W), ceil((i+1)*G/W)).
-            const uint32_t groups = a.shared.m / 256U;
-            const uint32_t first = VCore() * groups / VCores();
-            const uint32_t last = ((VCore() + 1U) * groups - 1U) / VCores();
-            DataSyncBarrier<MemDsbT::DDR>();
-            for (uint32_t g = first; g <= last; ++g) AscendC::AtomicAdd(SharedDyReady(g), 1);
+        if (UseStridedSharedDy()) {
+            const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, peer.xq));
+            MegaMoeSharedBF16::QuantizeFeaturesStrided(a.x, {data, data + a.hidden}, a.tokens, a.hidden,
+                                                       VCore(), VCores(), a.dyRowBytes, SharedDyReady(0));
+        } else {
+            publish(a.x, peer.xq, a.dyRowBytes);
+            if (a.shared.useRoutedQuantizedDy && !a.shared.waitSharedFeatures) {
+                // QuantizeFeatures partitions either whole rows or 256-column tiles.
+                // Each M256 group contains at least VCores() tiles in both formats,
+                // so a producer touches groups [floor(i*G/W), ceil((i+1)*G/W)).
+                const uint32_t groups = a.shared.m / 256U;
+                const uint32_t first = VCore() * groups / VCores();
+                const uint32_t last = ((VCore() + 1U) * groups - 1U) / VCores();
+                DataSyncBarrier<MemDsbT::DDR>();
+                for (uint32_t g = first; g <= last; ++g) AscendC::AtomicAdd(SharedDyReady(g), 1);
+            }
         }
         if (a.replaySourceX) publish(a.replaySourceX, peer.replayX, a.replayRowBytes);
         return;

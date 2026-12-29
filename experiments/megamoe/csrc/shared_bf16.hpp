@@ -140,9 +140,14 @@ struct SharedBF16Launch {
         }
         if (!backward && blocks > 0) {
             const int64_t rows = mx ? 256U : MegaMoeImpl::kBf16SharedDownRows;
+            const int64_t groups = (m + rows - 1) / rows;
             const int64_t flags = static_cast<int64_t>(MegaMoeImpl::SharedWaveFlag::Count) * blocks;
+            // Reserve 4 control cachelines + ceil(16 * m / 16) lines for Forward opts:
+            // F3_PIPE (EP<=4: dedupTable/accState/accRow0/accRow1 <= 16*m int32s) or
+            // F2 Quiet-Window Unpermute (EP>4: earlyMask[m] int32s).
+            const int64_t optLines = 4 + (16 * m + MegaMoeImpl::INT_CACHELINE - 1) / MegaMoeImpl::INT_CACHELINE;
             args.waveFlags = reinterpret_cast<uint64_t>(
-                scratch.emplace_back(torch::empty({flags + (m + rows - 1) / rows, MegaMoeImpl::INT_CACHELINE},
+                scratch.emplace_back(torch::empty({flags + 2 * groups + optLines, MegaMoeImpl::INT_CACHELINE},
                                                   like.options().dtype(torch::kInt32))).data_ptr());
         } else if (backward && blocks > 0) {
             const int64_t rows = mx ? 256U : MegaMoeImpl::kBf16SharedDownRows;
