@@ -1,0 +1,104 @@
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.cpp b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+index c5e9886..f3a1b01 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.cpp
++++ b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+@@ -419,4 +419,5 @@ Result UdmaTransportManager::OpenDevice(const TransportOptions& options)
+     multi_link_enabled_ = options.udmaQpConfig.multiLinkEnabled;
+     port_weighted_qps_ = options.udmaQpConfig.portWeightedQps;
++    clos_mode_ = clos_reuse::Select(std::getenv("ACLSHMEM_CLOS_REUSE"));
+     peer_routes_.clear();
+     endpoint_eid_aliases_.clear();
+@@ -649,4 +650,19 @@ Result UdmaTransportManager::BuildUdmaInfo(
+
+     std::vector<uint8_t> eid_table_host;
++    if (clos_mode_ != clos_reuse::Mode::Off) {
++        clos_reuse::Report report;
++        if (!clos_reuse::Prepare(clos_mode_, rank_count_, rank_id_, channel_ptrs.size(), sq_contexts_by_qp,
++                                 cq_contexts_by_qp, remote_buffers_by_qp, qp_valid, report)) {
++            SHM_LOG_ERROR("CLOS coverage or shared queue mismatch. Refusing to publish the UDMA table");
++            return ACLSHMEM_INVALID_VALUE;
++        }
++        SHM_LOG_INFO("CLOS reuse rank=" << rank_id_
++                     << " mode=" << (clos_mode_ == clos_reuse::Mode::Check ? "check" : "compose")
++                     << " handles=" << report.handles << " added=" << report.added
++                     << " local_diff=" << report.localDiff << " target_diff=" << report.targetDiff);
++        if (report.localDiff != 0 || report.targetDiff != 0) {
++            SHM_LOG_WARN("Dense comparison failed. Keep dense channels and do not enable CLOS composition");
++        }
++    }
+     ret = PrepareUdmaInfoBuffers(eid_table_host);
+     if (ret != ACLSHMEM_SUCCESS) {
+@@ -907,4 +923,10 @@ Result UdmaTransportManager::FillHostUdmaInfo(
+     }
+
++    if (clos_mode_ != clos_reuse::Mode::Off &&
++        (jetty_maps.jetty_key_to_state_idx.size() != clos_reuse::kStates ||
++         queue_state_dev_list_.size() != clos_reuse::kStates)) {
++        SHM_LOG_ERROR("Unexpected independent SQ count for CLOS reuse: " << queue_state_dev_list_.size());
++        return ACLSHMEM_INNER_ERROR;
++    }
+     PrintSharedJettyGrouping(jetty_maps.state_idx_to_dst_pes, valid_slot_count);
+     return ACLSHMEM_SUCCESS;
+@@ -1471,8 +1493,17 @@ Result UdmaTransportManager::ExchangeEndpointDescriptors(EndpointExchange& excha
+         uint32_t qps;
+         uint32_t sparse;
+-        uint32_t port_weighted;
++        uint32_t route_flags;
+     };
+-    const CountConfig local{
+-        local_endpoint_count, qp_num_, peer_qp_masks_.empty() ? 0U : 1U, port_weighted_qps_ ? 1U : 0U};
++    // Keep the bootstrap width, original sparse field and bit 0 of the weighted flag.
++    // Exchange invalid selections too, so a bad rank cannot skip this collective.
++    auto mode = clos_mode_;
++    if (mode != clos_reuse::Mode::Off &&
++        (ACLSHMEM_UDMA_RELAY_ENABLED || qp_num_ != clos_reuse::kQps || !shared_jetty_enabled_ ||
++         !port_weighted_qps_ || multi_link_enabled_ || !net_layer_policy_.empty() || !peer_qp_masks_.empty() ||
++         !clos_reuse::Compatible(peer_routes_, rank_count_, rank_id_, NetType::Mesh, NetType::Clos))) {
++        mode = clos_reuse::Mode::Invalid;
++    }
++    const uint32_t flags = (port_weighted_qps_ ? 1U : 0U) | (static_cast<uint32_t>(mode) << 1U);
++    const CountConfig local{local_endpoint_count, qp_num_, peer_qp_masks_.empty() ? 0U : 1U, flags};
+     std::vector<CountConfig> configs(rank_count_);
+     auto ret = g_boot_handle.allgather(&local, configs.data(), sizeof(CountConfig), &g_boot_handle);
+@@ -1481,5 +1512,5 @@ Result UdmaTransportManager::ExchangeEndpointDescriptors(EndpointExchange& excha
+     for (uint32_t peer = 0; peer < rank_count_; ++peer) {
+         if (configs[peer].qps != local.qps || configs[peer].sparse != local.sparse ||
+-            configs[peer].port_weighted != local.port_weighted) {
++            configs[peer].route_flags != local.route_flags) {
+             SHM_LOG_ERROR("Ranks disagree on UDMA channel configuration");
+             return ACLSHMEM_INVALID_VALUE;
+@@ -1487,5 +1518,9 @@ Result UdmaTransportManager::ExchangeEndpointDescriptors(EndpointExchange& excha
+         exchange.counts[peer] = configs[peer].count;
+     }
+-    if (local.port_weighted && !local.sparse && !ACLSHMEM_UDMA_RELAY_ENABLED && local.qps > 1U) {
++    if (mode == clos_reuse::Mode::Invalid) {
++        SHM_LOG_ERROR("Invalid ACLSHMEM_CLOS_REUSE or unsupported direct UDMA configuration/topology");
++        return ACLSHMEM_INVALID_VALUE;
++    }
++    if (port_weighted_qps_ && !local.sparse && !ACLSHMEM_UDMA_RELAY_ENABLED && local.qps > 1U) {
+         ret = ValidatePortWeightedRoutes();
+         if (ret != ACLSHMEM_SUCCESS) {
+@@ -1884,4 +1919,7 @@ Result UdmaTransportManager::BuildDirectChannels(const EndpointExchange& exchang
+             if (!peer_qp_masks_.empty() && !(peer_qp_masks_[peer] & (uint64_t{1} << qp_idx)))
+                 continue;
++            if (clos_mode_ == clos_reuse::Mode::Compose && !clos_reuse::Keep(rank_count_, rank_id_, peer, qp_idx)) {
++                continue;
++            }
+             const auto& route = route_it->second.qp_routes[qp_idx];
+             const auto policy_it = net_layer_policy_.find(qp_idx);
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.h b/src/host/transport/device_udma/device_udma_transport_manager.h
+index e958e21..c5e4277 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.h
++++ b/src/host/transport/device_udma/device_udma_transport_manager.h
+@@ -28,4 +28,5 @@
+ #include "dl_hcomm_def.h"
+ #include "device_udma_def.h"
++#include "clos_reuse.h"
+ #if defined(ACLSHMEM_MSSANITIZER_BUILD)
+ #include "mstx/mstx_mem_register.h"
+@@ -292,4 +293,5 @@ private:
+     bool multi_link_enabled_{false};
+     bool port_weighted_qps_{false};
++    clos_reuse::Mode clos_mode_{clos_reuse::Mode::Off};
+     uint32_t user_id_{0};
+     uint32_t phy_id_{0};

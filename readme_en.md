@@ -292,6 +292,8 @@ except BaseException as error:
 For routed experts only, set `num_shared_experts=0` and omit shared-weight conversion and arguments. Keep the returned weight pairs intact and reuse them.
 See [example.py](experiments/megamoe/python/deep_ep_experimental/megamoe/example.py) for input generation and a runnable multi-process example, and the [MegaMoE guide](experiments/megamoe/README.md) for the full interface contract.
 
+The [CLOS channel reuse proposal](experiments/megamoe/docs/clos-channel-reuse.md) preserves on-board Mesh routes. The optional [SHMEM host experiment](experiments/megamoe/clos_reuse/README.md) includes the EP16 and EP32 implementation and CPU tests.
+
 Tensor layouts, event synchronization, and buffer lifecycle are described in the [API guide](docs/api.md) and [Elastic guide](docs/elastic.md).
 
 ### MegaMoE BF16 inference and training example

@@ -283,6 +283,8 @@ except BaseException as error:
 不使用共享专家时，将 `num_shared_experts` 设为 `0`，省略共享权重的转换及传参。转换后的权重应完整保留并复用。
 包含输入生成和多进程运行步骤的示例见 [example.py](experiments/megamoe/python/deep_ep_experimental/megamoe/example.py)，完整接口约束见 [MegaMoE 文档](experiments/megamoe/README.md)。
 
+[跨板 CLOS 建链方案](experiments/megamoe/docs/clos-channel-reuse.md)说明如何保留同板 Mesh。[独立 SHMEM Host 实验](experiments/megamoe/clos_reuse/README.md)包含 EP16 和 EP32 的实现与离线回归。
+
 Tensor 布局、事件同步及 Buffer 生命周期见 [API 文档](docs/api.md)与 [Elastic 文档](docs/elastic.md)。
 
 ### MegaMoE BF16 推理与训练示例
