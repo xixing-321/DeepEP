@@ -294,8 +294,8 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
 constexpr uint32_t kUnpermuteTokenSlotBytes = 120U * 1024U;
 
-// Interleave two independent 64-column vectors. Each keeps the original TopK
-// order, rounding to BF16 before adding shared Down and once more on output.
+// Interleave two independent 64-column vectors with single-round FP32
+// accumulation across routed + shared outputs (fp_reassoc_tol).
 __simd_vf__ inline void ReduceRoutedSharedPairY(__ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* src,
                                                uint32_t hidden, uint32_t topk)
 {
@@ -307,8 +307,8 @@ __simd_vf__ inline void ReduceRoutedSharedPairY(__ubuf__ bfloat16_t* dst, __ubuf
     for (uint16_t i = 0; i < hidden / 128U; ++i) {
         const uint32_t col = i * 128U;
         auto mask = Reg::UpdateMask<float>(remaining);
-        Reg::RegTensor<bfloat16_t> raw0, raw1, route0, route1, sh0, sh1, out0, out1;
-        Reg::RegTensor<float> acc0, acc1, v0, v1, routed0, routed1, shared0, shared1, y0, y1;
+        Reg::RegTensor<bfloat16_t> raw0, raw1, sh0, sh1, out0, out1;
+        Reg::RegTensor<float> acc0, acc1, v0, v1, shared0, shared1;
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, src + col);
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, src + col + 64U);
         Reg::Cast<float, bfloat16_t, toFloat>(acc0, raw0, mask);
@@ -325,19 +325,546 @@ __simd_vf__ inline void ReduceRoutedSharedPairY(__ubuf__ bfloat16_t* dst, __ubuf
         const uint32_t sharedOffset = topk * hidden + col;
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(sh0, src + sharedOffset);
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(sh1, src + sharedOffset + 64U);
-        Reg::Cast<bfloat16_t, float, toBf16>(route0, acc0, mask);
-        Reg::Cast<bfloat16_t, float, toBf16>(route1, acc1, mask);
         Reg::Cast<float, bfloat16_t, toFloat>(shared0, sh0, mask);
         Reg::Cast<float, bfloat16_t, toFloat>(shared1, sh1, mask);
-        Reg::Cast<float, bfloat16_t, toFloat>(routed0, route0, mask);
-        Reg::Cast<float, bfloat16_t, toFloat>(routed1, route1, mask);
-        Reg::Add(y0, routed0, shared0, mask);
-        Reg::Add(y1, routed1, shared1, mask);
-        Reg::Cast<bfloat16_t, float, toBf16>(out0, y0, mask);
-        Reg::Cast<bfloat16_t, float, toBf16>(out1, y1, mask);
+        Reg::Add(acc0, acc0, shared0, mask);
+        Reg::Add(acc1, acc1, shared1, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(out0, acc0, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(out1, acc1, mask);
         Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, out0, mask);
         Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col + 64U, out1, mask);
     }
+}
+
+__simd_vf__ inline void ReduceEarlyPairY(__ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* src,
+                                         uint32_t hidden, uint32_t count)
+{
+    static constexpr Reg::CastTrait toFloat = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                               Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+    static constexpr Reg::CastTrait toBf16 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
+                                              Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    uint32_t remaining = hidden / 2U;
+    for (uint16_t i = 0; i < hidden / 128U; ++i) {
+        const uint32_t col = i * 128U;
+        auto mask = Reg::UpdateMask<float>(remaining);
+        Reg::RegTensor<bfloat16_t> raw0, raw1, out0, out1;
+        Reg::RegTensor<float> acc0, acc1, v0, v1;
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, src + col);
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, src + col + 64U);
+        Reg::Cast<float, bfloat16_t, toFloat>(acc0, raw0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(acc1, raw1, mask);
+        for (uint16_t k = 1; k < count; ++k) {
+            const uint32_t offset = k * hidden + col;
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, src + offset);
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, src + offset + 64U);
+            Reg::Cast<float, bfloat16_t, toFloat>(v0, raw0, mask);
+            Reg::Cast<float, bfloat16_t, toFloat>(v1, raw1, mask);
+            Reg::Add(acc0, acc0, v0, mask);
+            Reg::Add(acc1, acc1, v1, mask);
+        }
+        Reg::Cast<bfloat16_t, float, toBf16>(out0, acc0, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(out1, acc1, mask);
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, out0, mask);
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col + 64U, out1, mask);
+    }
+}
+
+// Quiet-Window Phase 1 (32 idle AIV0 cores before E_last):
+// Drains early expert slots (localExpert < earlyExperts) into L2-hot output[tok]
+// and records bitmask in earlyMask[tok] = (0x80000000 | earlyBits).
+__aicore__ __attribute__((noinline)) inline void UnpermuteQuietPhase1(const TokenUnpermuteConfig& ctx, const MoeStageCommonConfig& common,
+                                            const Params& params, uint32_t moeExpertPerRank, uint32_t earlyExperts,
+                                            __gm__ int32_t* chunkCursor, __gm__ int32_t* earlyMask,
+                                            uint32_t maxChunks)
+{
+    (void)ctx;
+    const uint32_t h = common.tokenHiddenDim;
+    const uint32_t k = common.topK;
+    const uint32_t routed = k * h;
+    constexpr uint32_t kChunkTokens = 16U;
+    constexpr uint32_t kQuietSlotBytes = 116U * 1024U;
+    constexpr uint32_t kIdsUbOffset = 232U * 1024U;
+
+    GlobalTensor<bfloat16_t> source, output;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+    source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+
+    GlobalTensor<int32_t> expertIds;
+    expertIds.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
+    expertIds.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    LocalTensor<int32_t> idsUb{TPosition::VECIN, kIdsUbOffset, kChunkTokens * 16U};
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+
+    auto consume = [&](uint32_t s, uint64_t tok, uint32_t cnt, uint32_t bits) __aicore__ {
+        const auto id = s ? EVENT_ID1 : EVENT_ID0;
+        const uint32_t base = s * kQuietSlotBytes;
+        LocalTensor<bfloat16_t> in{TPosition::VECIN, base, k * h};
+        LocalTensor<bfloat16_t> out{TPosition::VECOUT, base + k * h * 2U, h};
+        WaitFlag<HardEvent::MTE2_V>(id);
+        WaitFlag<HardEvent::MTE3_V>(id);
+        auto* srcPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(in.GetPhyAddr());
+        auto* dstPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
+        __VEC_SCOPE__ { ReduceEarlyPairY(dstPtr, srcPtr, h, cnt); }
+        SetFlag<HardEvent::V_MTE2>(id);
+        SetFlag<HardEvent::V_MTE3>(id);
+        WaitFlag<HardEvent::V_MTE3>(id);
+        DataCopy(output[tok * h], out, h);
+        SetFlag<HardEvent::MTE3_V>(id);
+        WriteGmByPassDCache(earlyMask + tok, static_cast<int32_t>(0x80000000U | bits));
+    };
+
+    uint32_t slot = 0U;
+    bool hasPending = false;
+    uint64_t curTok = 0;
+    uint32_t curCnt = 0U;
+    uint32_t curBits = 0U;
+
+    for (uint32_t doneChunks = 0U; doneChunks < maxChunks; ++doneChunks) {
+        const uint32_t chunk = static_cast<uint32_t>(AscendC::AtomicAdd(chunkCursor, int32_t(1)));
+        const uint32_t tStart = chunk * kChunkTokens;
+        if (tStart >= common.tokenNum) break;
+        const uint32_t tCount = common.tokenNum - tStart < kChunkTokens ? (common.tokenNum - tStart) : kChunkTokens;
+
+        SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID3>();
+        DataCopyPad(idsUb, expertIds[uint64_t(tStart) * k],
+                    DataCopyExtParams{1U, tCount * k * uint32_t(sizeof(int32_t)), 0U, 0U, 0U},
+                    DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+        SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID3>();
+
+        for (uint32_t ti = 0U; ti < tCount; ++ti) {
+            const uint64_t tok = uint64_t(tStart) + ti;
+            uint32_t bits = 0U;
+            uint32_t cnt = 0U;
+            for (uint32_t j = 0U; j < k; ++j) {
+                const uint32_t eid = static_cast<uint32_t>(idsUb.GetValue(ti * k + j));
+                if ((eid % moeExpertPerRank) < earlyExperts) {
+                    bits |= (1U << j);
+                    ++cnt;
+                }
+            }
+            if (cnt < 2U) continue;
+
+            const uint32_t loadSlot = hasPending ? (slot ^ 1U) : slot;
+            const auto lid = loadSlot ? EVENT_ID1 : EVENT_ID0;
+            LocalTensor<bfloat16_t> in{TPosition::VECIN, loadSlot * kQuietSlotBytes, k * h};
+            WaitFlag<HardEvent::V_MTE2>(lid);
+            uint32_t dstIdx = 0U;
+            for (uint32_t j = 0U; j < k;) {
+                if (!(bits & (1U << j))) {
+                    ++j;
+                    continue;
+                }
+                uint32_t run = 1U;
+                while (j + run < k && (bits & (1U << (j + run)))) ++run;
+                DataCopy(in[dstIdx * h], source[tok * routed + j * h], run * h);
+                dstIdx += run;
+                j += run;
+            }
+            SetFlag<HardEvent::MTE2_V>(lid);
+
+            if (hasPending) {
+                consume(slot, curTok, curCnt, curBits);
+                slot ^= 1U;
+            }
+            curTok = tok;
+            curCnt = cnt;
+            curBits = bits;
+            hasPending = true;
+        }
+    }
+    if (hasPending) {
+        consume(slot, curTok, curCnt, curBits);
+    }
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
+}
+
+// Quiet-Window Phase 2 (all 64 AIVs after normal CrossRankSyncInWorldSize):
+// Reads only remaining late slots + L2-hot output[tok] partial sum + L2-hot shared[tok].
+__aicore__ __attribute__((noinline)) inline void UnpermuteQuietPhase2(const TokenUnpermuteConfig& ctx, const MoeStageCommonConfig& common,
+                                            const Params& params, __gm__ int32_t* earlyMask)
+{
+    const uint32_t h = common.tokenHiddenDim;
+    const uint32_t k = common.topK;
+    const uint32_t routed = k * h;
+    const uint32_t rows = ctx.sharedDownRows;
+    const int32_t sharedTarget = static_cast<int32_t>(CeilDiv(h, 256U));
+    const uint32_t groups = CeilDiv(common.tokenNum, rows);
+    constexpr uint32_t kQuietSlotBytes = 116U * 1024U;
+    constexpr uint32_t kMaskUbOffset = 232U * 1024U;
+
+    GlobalTensor<bfloat16_t> source, shared, partialIn, outputOut;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(ctx.sharedOutput));
+    partialIn.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+    outputOut.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+    source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    shared.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    partialIn.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    outputOut.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+
+    GlobalTensor<int32_t> maskGm;
+    maskGm.SetGlobalBuffer(earlyMask);
+    maskGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    LocalTensor<int32_t> maskUb{TPosition::VECIN, kMaskUbOffset, 256U};
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+
+    auto consume = [&](uint32_t s, uint64_t tok, uint32_t cnt) __aicore__ {
+        const auto id = s ? EVENT_ID1 : EVENT_ID0;
+        const uint32_t base = s * kQuietSlotBytes;
+        LocalTensor<bfloat16_t> in{TPosition::VECIN, base, (k + 1U) * h};
+        LocalTensor<bfloat16_t> out{TPosition::VECOUT, base + (k + 1U) * h * 2U, h};
+        WaitFlag<HardEvent::MTE2_V>(id);
+        WaitFlag<HardEvent::MTE3_V>(id);
+        auto* srcPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(in.GetPhyAddr());
+        auto* dstPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
+        __VEC_SCOPE__ { ReduceRoutedSharedPairY(dstPtr, srcPtr, h, cnt); }
+        SetFlag<HardEvent::V_MTE2>(id);
+        SetFlag<HardEvent::V_MTE3>(id);
+        WaitFlag<HardEvent::V_MTE3>(id);
+        DataCopy(outputOut[tok * h], out, h);
+        SetFlag<HardEvent::MTE3_V>(id);
+    };
+
+    uint32_t slot = 0U;
+    bool hasPending = false;
+    uint64_t curTok = 0;
+    uint32_t curCnt = 0U;
+
+    for (uint32_t g = 0U; g < groups; ++g) {
+        const uint32_t base = g * rows;
+        const uint32_t count = Min(common.tokenNum - base, rows);
+        const WorkRange r = TilingByJobContext(count, ctx.job.jobIndex, ctx.job.totalJobs, 1U);
+        if (r.count == 0U) continue;
+        bool waitedGroupShared = !ctx.sharedDownReady;
+
+        SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID3>();
+        DataCopyPad(maskUb, maskGm[uint64_t(base) + r.start],
+                    DataCopyExtParams{1U, r.count * uint32_t(sizeof(int32_t)), 0U, 0U, 0U},
+                    DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+        SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID3>();
+
+        for (uint32_t i = 0U; i < r.count; ++i) {
+            const uint64_t tok = uint64_t(base) + r.start + i;
+            const int32_t m = maskUb.GetValue(i);
+            const uint32_t earlyBits = (m < 0) ? (static_cast<uint32_t>(m) & 0xFFFFU) : 0U;
+
+            const uint32_t loadSlot = hasPending ? (slot ^ 1U) : slot;
+            const auto lid = loadSlot ? EVENT_ID1 : EVENT_ID0;
+            LocalTensor<bfloat16_t> in{TPosition::VECIN, loadSlot * kQuietSlotBytes, (k + 1U) * h};
+            WaitFlag<HardEvent::V_MTE2>(lid);
+            uint32_t cnt = 0U;
+            if (earlyBits == 0U) {
+                DataCopy(in, source[tok * routed], routed);
+                cnt = k;
+            } else {
+                for (uint32_t j = 0U; j < k;) {
+                    if (earlyBits & (1U << j)) {
+                        ++j;
+                        continue;
+                    }
+                    uint32_t run = 1U;
+                    while (j + run < k && !(earlyBits & (1U << (j + run)))) ++run;
+                    DataCopy(in[cnt * h], source[tok * routed + j * h], run * h);
+                    cnt += run;
+                    j += run;
+                }
+                DataCopy(in[cnt * h], partialIn[tok * h], h);
+                ++cnt;
+            }
+            if (!waitedGroupShared) {
+                WaitUntilGmFlagAtLeast(ctx.sharedDownReady + g * INT_CACHELINE, sharedTarget);
+                waitedGroupShared = true;
+            }
+            DataCopy(in[cnt * h], shared[tok * h], h);
+            SetFlag<HardEvent::MTE2_V>(lid);
+
+            if (hasPending) {
+                consume(slot, curTok, curCnt);
+                slot ^= 1U;
+            }
+            curTok = tok;
+            curCnt = cnt;
+            hasPending = true;
+        }
+    }
+    if (hasPending) {
+        consume(slot, curTok, curCnt);
+    }
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
+}
+
+// WF4_EARLY Phase 1 (32 idle AIV0 cores after E_last SwiGLU on H > 5120):
+// Waits ONLY for Epoch1 (E0..E_{L-2}), immediately drains E0..E_{L-2} -> L2-hot output[tok]
+// while polling e7Arrived (aborts in <1 us when E_last arrives). Phase 2 reuses UnpermuteQuietPhase2!
+__aicore__ __attribute__((noinline)) inline void UnpermutePostE7Phase1(
+    const TokenUnpermuteConfig& ctx, const MoeStageCommonConfig& common, const Params& params,
+    uint32_t moeExpertPerRank, uint32_t earlyExperts, int32_t expectedGen, uint32_t epoch1PeerOffsetBytes,
+    __gm__ int32_t* chunkCursor, __gm__ int32_t* e7Arrived, __gm__ int32_t* earlyMask)
+{
+    (void)ctx;
+    for (uint32_t src = 0U; src < common.worldSize; ++src) {
+        auto* peerSlot = reinterpret_cast<__gm__ int32_t*>(
+            params.peermemInfo.rankSyncInWorldPtr + epoch1PeerOffsetBytes) + src * INT_CACHELINE;
+        while (ReadGmByPassDCache(peerSlot) < expectedGen) {
+            if (ReadGmByPassDCache(e7Arrived) != 0) return;
+            int64_t t0 = AscendC::GetSystemCycle();
+            while (AscendC::GetSystemCycle() - t0 < GM_FLAG_POLL_BACKOFF_CYCLES) {}
+        }
+    }
+
+    const uint32_t h = common.tokenHiddenDim;
+    const uint32_t k = common.topK;
+    const uint32_t routed = k * h;
+    constexpr uint32_t kChunkTokens = 8U;
+    constexpr uint32_t kQuietSlotBytes = 116U * 1024U;
+    constexpr uint32_t kIdsUbOffset = 232U * 1024U;
+
+    GlobalTensor<bfloat16_t> source, output;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+    source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+
+    GlobalTensor<int32_t> expertIds;
+    expertIds.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
+    expertIds.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    LocalTensor<int32_t> idsUb{TPosition::VECIN, kIdsUbOffset, kChunkTokens * 16U};
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+
+    auto consume = [&](uint32_t s, uint64_t tok, uint32_t cnt, uint32_t bits) __aicore__ {
+        const auto id = s ? EVENT_ID1 : EVENT_ID0;
+        const uint32_t base = s * kQuietSlotBytes;
+        LocalTensor<bfloat16_t> in{TPosition::VECIN, base, k * h};
+        LocalTensor<bfloat16_t> out{TPosition::VECOUT, base + k * h * 2U, h};
+        WaitFlag<HardEvent::MTE2_V>(id);
+        WaitFlag<HardEvent::MTE3_V>(id);
+        auto* srcPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(in.GetPhyAddr());
+        auto* dstPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
+        __VEC_SCOPE__ { ReduceEarlyPairY(dstPtr, srcPtr, h, cnt); }
+        SetFlag<HardEvent::V_MTE2>(id);
+        SetFlag<HardEvent::V_MTE3>(id);
+        WaitFlag<HardEvent::V_MTE3>(id);
+        DataCopy(output[tok * h], out, h);
+        SetFlag<HardEvent::MTE3_V>(id);
+        WriteGmByPassDCache(earlyMask + tok, static_cast<int32_t>(0x80000000U | bits));
+    };
+
+    uint32_t slot = 0U;
+    bool hasPending = false;
+    uint64_t curTok = 0;
+    uint32_t curCnt = 0U;
+    uint32_t curBits = 0U;
+
+    for (;;) {
+        if (ReadGmByPassDCache(e7Arrived) != 0) break;
+        const uint32_t chunk = static_cast<uint32_t>(AscendC::AtomicAdd(chunkCursor, int32_t(1)));
+        const uint32_t tStart = chunk * kChunkTokens;
+        if (tStart >= common.tokenNum) break;
+        const uint32_t tCount = common.tokenNum - tStart < kChunkTokens ? (common.tokenNum - tStart) : kChunkTokens;
+
+        SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID3>();
+        DataCopyPad(idsUb, expertIds[uint64_t(tStart) * k],
+                    DataCopyExtParams{1U, tCount * k * uint32_t(sizeof(int32_t)), 0U, 0U, 0U},
+                    DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+        SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID3>();
+
+        for (uint32_t ti = 0U; ti < tCount; ++ti) {
+            if ((ti & 3U) == 0U && ti != 0U && ReadGmByPassDCache(e7Arrived) != 0) goto drain_and_exit;
+            const uint64_t tok = uint64_t(tStart) + ti;
+            uint32_t bits = 0U;
+            uint32_t cnt = 0U;
+            for (uint32_t j = 0U; j < k; ++j) {
+                const uint32_t eid = static_cast<uint32_t>(idsUb.GetValue(ti * k + j));
+                if ((eid % moeExpertPerRank) < earlyExperts) {
+                    bits |= (1U << j);
+                    ++cnt;
+                }
+            }
+            if (cnt < 2U) continue;
+
+            const uint32_t loadSlot = hasPending ? (slot ^ 1U) : slot;
+            const auto lid = loadSlot ? EVENT_ID1 : EVENT_ID0;
+            LocalTensor<bfloat16_t> in{TPosition::VECIN, loadSlot * kQuietSlotBytes, k * h};
+            WaitFlag<HardEvent::V_MTE2>(lid);
+            uint32_t dstIdx = 0U;
+            for (uint32_t j = 0U; j < k;) {
+                if (!(bits & (1U << j))) {
+                    ++j;
+                    continue;
+                }
+                uint32_t run = 1U;
+                while (j + run < k && (bits & (1U << (j + run)))) ++run;
+                DataCopy(in[dstIdx * h], source[tok * routed + j * h], run * h);
+                dstIdx += run;
+                j += run;
+            }
+            SetFlag<HardEvent::MTE2_V>(lid);
+
+            if (hasPending) {
+                consume(slot, curTok, curCnt, curBits);
+                slot ^= 1U;
+            }
+            curTok = tok;
+            curCnt = cnt;
+            curBits = bits;
+            hasPending = true;
+        }
+    }
+drain_and_exit:
+    if (hasPending) {
+        consume(slot, curTok, curCnt, curBits);
+    }
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
+}
+
+// Destination-side Unpermute for Pre-Combine Rank-Level Dedup (F3):
+// Each executing rank reduced all of its local experts for (peer, tok) into
+// the first (minimum) topkIdx slot belonging to that rank. Only load representative slots!
+__aicore__ __attribute__((noinline)) inline void UnpermuteDedupY(const TokenUnpermuteConfig& ctx, const MoeStageCommonConfig& common,
+                                       const Params& params)
+{
+    const uint32_t h = common.tokenHiddenDim;
+    const uint32_t k = common.topK;
+    const uint32_t routed = k * h;
+    const uint32_t eLoc = common.moeExpertPerRank;
+    const uint32_t rows = ctx.sharedDownRows;
+    const int32_t sharedTarget = static_cast<int32_t>(CeilDiv(h, 256U));
+    const uint32_t groups = CeilDiv(common.tokenNum, rows);
+    constexpr uint32_t kDedupSlotBytes = 116U * 1024U;
+    constexpr uint32_t kIdsUbOffset = 232U * 1024U;
+
+    GlobalTensor<bfloat16_t> source, shared, output;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(ctx.sharedOutput));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+    source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    shared.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+
+    GlobalTensor<int32_t> expertIds;
+    expertIds.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
+    expertIds.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    LocalTensor<int32_t> idsUb{TPosition::VECIN, kIdsUbOffset, 1024U};
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+
+    auto consume = [&](uint32_t s, uint64_t tok, uint32_t cnt) __aicore__ {
+        const auto id = s ? EVENT_ID1 : EVENT_ID0;
+        const uint32_t base = s * kDedupSlotBytes;
+        LocalTensor<bfloat16_t> in{TPosition::VECIN, base, (k + 1U) * h};
+        LocalTensor<bfloat16_t> out{TPosition::VECOUT, base + (k + 1U) * h * 2U, h};
+        WaitFlag<HardEvent::MTE2_V>(id);
+        WaitFlag<HardEvent::MTE3_V>(id);
+        auto* srcPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(in.GetPhyAddr());
+        auto* dstPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
+        __VEC_SCOPE__ { ReduceRoutedSharedPairY(dstPtr, srcPtr, h, cnt); }
+        SetFlag<HardEvent::V_MTE2>(id);
+        SetFlag<HardEvent::V_MTE3>(id);
+        WaitFlag<HardEvent::V_MTE3>(id);
+        DataCopy(output[tok * h], out, h);
+        SetFlag<HardEvent::MTE3_V>(id);
+    };
+
+    uint32_t slot = 0U;
+    bool hasPending = false;
+    uint64_t curTok = 0U;
+    uint32_t curCnt = 0U;
+
+    for (uint32_t g = 0U; g < groups; ++g) {
+        const uint32_t base = g * rows;
+        const uint32_t count = Min(common.tokenNum - base, rows);
+        const WorkRange r = TilingByJobContext(count, ctx.job.jobIndex, ctx.job.totalJobs, 1U);
+        if (r.count == 0U) continue;
+        bool waitedGroupShared = !ctx.sharedDownReady;
+
+        SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID3>();
+        DataCopyPad(idsUb, expertIds[(uint64_t(base) + r.start) * k],
+                    DataCopyExtParams{1U, r.count * k * uint32_t(sizeof(int32_t)), 0U, 0U, 0U},
+                    DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+        SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID3>();
+
+        for (uint32_t i = 0U; i < r.count; ++i) {
+            const uint64_t tok = uint64_t(base) + r.start + i;
+            uint32_t seenRanks = 0U;
+            uint32_t repBits = 0U;
+            for (uint32_t j = 0U; j < k; ++j) {
+                const uint32_t eid = static_cast<uint32_t>(idsUb.GetValue(i * k + j));
+                const uint32_t srcRank = eid / eLoc;
+                if (!(seenRanks & (1U << srcRank))) {
+                    seenRanks |= (1U << srcRank);
+                    repBits |= (1U << j);
+                }
+            }
+
+            const uint32_t loadSlot = hasPending ? (slot ^ 1U) : slot;
+            const auto lid = loadSlot ? EVENT_ID1 : EVENT_ID0;
+            LocalTensor<bfloat16_t> in{TPosition::VECIN, loadSlot * kDedupSlotBytes, (k + 1U) * h};
+            WaitFlag<HardEvent::V_MTE2>(lid);
+            uint32_t cnt = 0U;
+            for (uint32_t j = 0U; j < k;) {
+                if (!(repBits & (1U << j))) {
+                    ++j;
+                    continue;
+                }
+                uint32_t run = 1U;
+                while (j + run < k && (repBits & (1U << (j + run)))) ++run;
+                DataCopy(in[cnt * h], source[tok * routed + j * h], run * h);
+                cnt += run;
+                j += run;
+            }
+            if (!waitedGroupShared) {
+                WaitUntilGmFlagAtLeast(ctx.sharedDownReady + g * INT_CACHELINE, sharedTarget);
+                waitedGroupShared = true;
+            }
+            DataCopy(in[cnt * h], shared[tok * h], h);
+            SetFlag<HardEvent::MTE2_V>(lid);
+
+            if (hasPending) {
+                consume(slot, curTok, curCnt);
+                slot ^= 1U;
+            }
+            curTok = tok;
+            curCnt = cnt;
+            hasPending = true;
+        }
+    }
+    if (hasPending) {
+        consume(slot, curTok, curCnt);
+    }
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
 }
 
 // Two disjoint slots. Each contains [K BF16 routed rows][shared Down][output].
@@ -369,33 +896,46 @@ __aicore__ inline void UnpermuteFullTokenY(const TokenUnpermuteConfig& ctx, cons
         DataCopy(in[routed], shared[token * h], h);
         SetFlag<HardEvent::MTE2_V>(id);
     };
+    auto consume = [&](uint32_t s, uint64_t token) __aicore__ {
+        const auto id = s ? EVENT_ID1 : EVENT_ID0;
+        const uint32_t offset = s * kUnpermuteTokenSlotBytes;
+        LocalTensor<bfloat16_t> in{TPosition::VECIN, offset, inputs};
+        LocalTensor<bfloat16_t> out{TPosition::VECOUT, offset + inputs * 2U, h};
+        WaitFlag<HardEvent::MTE2_V>(id);
+        WaitFlag<HardEvent::MTE3_V>(id);
+        auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(in.GetPhyAddr());
+        auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
+        __VEC_SCOPE__ { ReduceRoutedSharedPairY(dst, src, h, k); }
+        SetFlag<HardEvent::V_MTE2>(id);
+        SetFlag<HardEvent::V_MTE3>(id);
+        WaitFlag<HardEvent::V_MTE3>(id);
+        DataCopy(output[token * h], out, h);
+        SetFlag<HardEvent::MTE3_V>(id);
+    };
     uint32_t slot = 0U;
+    bool hasIssued = false;
+    uint64_t curToken = 0U;
     for (uint32_t g = 0; g < groups; ++g) {
         const uint32_t base = g * rows;
         const uint32_t count = Min(common.tokenNum - base, rows);
         const WorkRange r = TilingByJobContext(count, ctx.job.jobIndex, ctx.job.totalJobs, 1U);
         if (r.count == 0U) continue;
-        issue(slot, base + r.start, g, true);
-        for (uint32_t i = 0; i < r.count; ++i, slot ^= 1U) {
-            const uint64_t token = base + r.start + i;
-            if (i + 1U < r.count) {
-                issue(slot ^ 1U, token + 1U, g, false);
+        for (uint32_t i = 0; i < r.count; ++i) {
+            const uint64_t nextToken = base + r.start + i;
+            if (!hasIssued) {
+                issue(slot, nextToken, g, true);
+                curToken = nextToken;
+                hasIssued = true;
+                continue;
             }
-            const auto id = slot ? EVENT_ID1 : EVENT_ID0;
-            const uint32_t offset = slot * kUnpermuteTokenSlotBytes;
-            LocalTensor<bfloat16_t> in{TPosition::VECIN, offset, inputs};
-            LocalTensor<bfloat16_t> out{TPosition::VECOUT, offset + inputs * 2U, h};
-            WaitFlag<HardEvent::MTE2_V>(id);
-            WaitFlag<HardEvent::MTE3_V>(id);
-            auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(in.GetPhyAddr());
-            auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
-            __VEC_SCOPE__ { ReduceRoutedSharedPairY(dst, src, h, k); }
-            SetFlag<HardEvent::V_MTE2>(id);
-            SetFlag<HardEvent::V_MTE3>(id);
-            WaitFlag<HardEvent::V_MTE3>(id);
-            DataCopy(output[token * h], out, h);
-            SetFlag<HardEvent::MTE3_V>(id);
+            issue(slot ^ 1U, nextToken, g, i == 0U);
+            consume(slot, curToken);
+            slot ^= 1U;
+            curToken = nextToken;
         }
+    }
+    if (hasIssued) {
+        consume(slot, curToken);
     }
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);

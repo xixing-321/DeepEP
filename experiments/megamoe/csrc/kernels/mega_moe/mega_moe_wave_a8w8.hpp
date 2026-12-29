@@ -169,6 +169,20 @@ public:
 private:
     const SharedBF16Args* shared_ = nullptr;
     Catlass::Arch::Resource<Catlass::Arch::Ascend950>* sharedResource_ = nullptr;
+    bool dedupCombine_ = false;
+    __gm__ int32_t* dedupCtrl_ = nullptr;
+    __gm__ int32_t* dedupTable_ = nullptr;
+    __gm__ int32_t* dedupAccState_ = nullptr;
+    __gm__ int32_t* dedupAccRow0_ = nullptr;
+    __gm__ int32_t* dedupAccRow1_ = nullptr;
+    bool quietUnpermute_ = false;
+    bool postE7Unpermute_ = false;
+    uint32_t quietEarlyExperts_ = 0U;
+    int32_t quietExpectedGen_ = 0;
+    __gm__ int32_t* quietCtrl_ = nullptr;
+    static constexpr uint32_t kQuietEpoch1PeerOffsetBytes = 16U * 1024U;
+    static constexpr uint32_t kQuietEpoch1GenOffsetBytes = 17U * 1024U;
+    static constexpr uint32_t kQuietAiv0GenOffsetBytes = 18U * 1024U;
     __aicore__ inline GM_ADDR SharedFlag(SharedWaveFlag flag)
     {
         return reinterpret_cast<GM_ADDR>(shared_->waveFlags) +
@@ -191,9 +205,10 @@ private:
     __aicore__ inline uint32_t SendAndQuantBuffInit();
     __aicore__ inline CombineBufferConfig InitCombineBuffers();
     __aicore__ inline void ProcessSharedExpertGmm1();
+    __aicore__ __attribute__((noinline)) inline void BuildDedupTable();
     __aicore__ DEEPEP_W8A8_STAGE inline void ProcessMoeExpertStages();
     __aicore__ inline void ProcessSharedExpertGmm2();
-    __aicore__ DEEPEP_W8A8_STAGE inline void ProcessGmmPipeline();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ProcessGmmPipeline(__gm__ int32_t* sharedXReady = nullptr);
     __aicore__ inline bool IsSameExpertTokenPosition(const ExpertTokenPosition& currentPosition,
                                                      const ExpertTokenPosition& targetPosition) const;
     __aicore__ inline void BindWaveScratch(uint32_t wave, uint32_t firstRow);
@@ -619,10 +634,13 @@ __aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Sen
      * 中间插入新 buffer 时范围自动跟随；有效区随后每 token 均被完整覆写，残留位恒为良性 0。
      * h%64==0 时不存在上述缝隙，本清零不改变任何可观测行为。
      */
-    LocalTensor<int16_t> quantScratchSpan(TPosition::VECCALC, mxTempTensorAddr,
-                                          (routeRingAddr - mxTempTensorAddr) / sizeof(int16_t));
-    Duplicate<int16_t>(quantScratchSpan, 0, static_cast<int32_t>((routeRingAddr - mxTempTensorAddr) / sizeof(int16_t)));
-    SyncFuncStatic<AscendC::HardEvent::V_MTE2, SYNC_EVENT_ID2>();
+    if ((k_ & 63U) != 0U) {
+        LocalTensor<int16_t> quantScratchSpan(TPosition::VECCALC, mxTempTensorAddr,
+                                              (routeRingAddr - mxTempTensorAddr) / sizeof(int16_t));
+        Duplicate<int16_t>(quantScratchSpan, 0,
+                           static_cast<int32_t>((routeRingAddr - mxTempTensorAddr) / sizeof(int16_t)));
+        SyncFuncStatic<AscendC::HardEvent::V_MTE2, SYNC_EVENT_ID2>();
+    }
     uint32_t routeRingBytes = static_cast<uint32_t>(bufferConfig.bufferCount) * bufferConfig.bufferBytes;
     sendMaskScratch_.routeRingTensor = LocalTensor<uint8_t>(TPosition::VECCALC, routeRingAddr, routeRingBytes);
     uint32_t sendCntAccAddr = routeRingAddr + routeRingBytes;
@@ -764,12 +782,15 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool wideUrmaPeers = commonConfig_.worldSize > ForwardCombinePendingPeers::kWordBits;
     // Short peer runs on one node can make all owners post to the same peer
-    // at once. Stagger only dense waves with at most two groups per peer on average.
+    // at once. Stagger dense node-local waves up to 16 M-groups on EP<=8 when
+    // per-row combine payload is compact (k <= 4096); wider rows on EP=4
+    // saturate the 3 per-peer links and rely on two-wave UDMA pipelining.
     const bool spread = useAsyncUrma && params_.workspaceInfo.savedRoutesPtr &&
                         MegaMoeTransport::UsePhasedDispatch(*params_.tilingData) &&
                         MegaMoeTransport::IsSmallLocalW8A8Group(commonConfig_.worldSize,
                                                               tokenDispatchConfig_.ranksPerNode) &&
-                        mGroupsPerWave_ <= 2U * commonConfig_.worldSize;
+                        (mGroupsPerWave_ <= 2U * commonConfig_.worldSize ||
+                         (mGroupsPerWave_ <= 16U && k_ <= 4096U));
 #endif
     auto flushUrmaCombine = [&]() __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -797,7 +818,32 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #else
     constexpr bool twoWaves = false, rotatePair = false;
 #endif
+    bool dedupReadyWaited = !dedupCombine_;
+    bool epoch1Sent = false;
+    auto signalEpoch1 = [&]() __aicore__ {
+        if ((!quietUnpermute_ && !postE7Unpermute_) || epoch1Sent) return;
+        epoch1Sent = true;
+        SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID0>();
+        DataSyncBarrier<MemDsbT::DDR>();
+        const int32_t prev = AscendC::AtomicAdd(quietCtrl_, int32_t(1));
+        if (prev == static_cast<int32_t>(blockNum_ - 1U)) {
+            auto* localGen = reinterpret_cast<__gm__ int32_t*>(
+                params_.peermemInfo.rankSyncInWorldPtr + kQuietEpoch1GenOffsetBytes);
+            const int32_t gen = ReadGmByPassDCache(localGen) + 1;
+            WriteGmByPassDCache(localGen, gen);
+            for (uint32_t dst = 0U; dst < worldSize_; ++dst) {
+                auto* remoteSlot = reinterpret_cast<__gm__ int32_t*>(
+                    g_winRankAddr_[dst] + kQuietEpoch1PeerOffsetBytes) + rankId_ * INT_CACHELINE;
+                WriteGmByPassDCache(remoteSlot, gen);
+            }
+        }
+    };
     const auto send = [&](bool blocking) __aicore__ {
+        if (!dedupReadyWaited) {
+            WaitUntilGmFlagAtLeast(dedupCtrl_, static_cast<int32_t>(blockNum_));
+            dcci(reinterpret_cast<__gm__ void*>(dedupTable_), cache_line_t::ENTIRE_DATA_CACHE);
+            dedupReadyWaited = true;
+        }
         if (!haveRange) {
             pending = PlanWave(sent, WaveWidth(sentWaves));
             haveRange = true;
@@ -867,11 +913,20 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                     const auto n = Min(owned.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
                     const uint32_t first = owned.start + done;
                     PreloadWaveCombineMetaInfo(params_, waveCombineScratch_, logical + first, n, 0U);
-                    auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
-                    CombineWaveTokenRange<COMBINE_NO_QUANT>(commonConfig_, buffers, waveCombineScratch_, params_, data,
-                                                            first, n, 0U, seq,
-                                                            useAsyncUrma ? &dirtyUrmaPeers : nullptr);
-                    DrainCombineRowBuffers(seq, buffers.rowBufferCount);
+#ifdef DEEPEP_MEGAMOE_UDMA
+                    if (dedupCombine_) {
+                        CombineWaveTokenRangeDedup(commonConfig_, buffers, waveCombineScratch_, params_, e,
+                                                   logical + first, n, 0U, useAsyncUrma ? &dirtyUrmaPeers : nullptr,
+                                                   dedupTable_, dedupAccState_, dedupAccRow0_, dedupAccRow1_);
+                    } else
+#endif
+                    {
+                        auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
+                        CombineWaveTokenRange<COMBINE_NO_QUANT>(commonConfig_, buffers, waveCombineScratch_, params_,
+                                                                data, first, n, 0U, seq,
+                                                                useAsyncUrma ? &dirtyUrmaPeers : nullptr);
+                        DrainCombineRowBuffers(seq, buffers.rowBufferCount);
+                    }
                     done += n;
                 }
             }
@@ -887,7 +942,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         }
         // Keep the union of dirty peers across the pair. Ring slots are
         // released only after quiet. Never leave the last odd wave pending.
-        if (!twoWaves || (sentWaves & 1U) || sent.expertIdx >= moeExpertPerRank_) flushUrmaCombine();
+        const bool postE7Due = postE7Unpermute_ && !epoch1Sent && sent.expertIdx >= quietEarlyExperts_;
+        if (!twoWaves || (sentWaves & 1U) || sent.expertIdx >= moeExpertPerRank_ || postE7Due) {
+            flushUrmaCombine();
+            if ((quietUnpermute_ || postE7Unpermute_) && !epoch1Sent && sent.expertIdx >= quietEarlyExperts_) {
+                signalEpoch1();
+            }
+        }
         if (slots) {
             auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
             AtomicAdd(released + (sentWaves % slots) * INT_CACHELINE, int32_t(1));
@@ -967,6 +1028,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     }
     while (sentWaves < producedWaves) send(true);
     if (twoWaves) flushUrmaCombine();  // Covers trailing empty experts.
+    if (quietUnpermute_ && !epoch1Sent) signalEpoch1();
     if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
 }
 
@@ -1287,6 +1349,65 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
  * DispatchTokenRange 执行搬运和 ready 发布；GMM1、Activation、GMM2 与 Combine 复用同一 WAVE 终点。
  */
 template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ __attribute__((noinline)) inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::BuildDedupTable()
+{
+    if constexpr (g_coreType == AIC) return;
+    // Build dedupTable[peer * M + tok] in ~4 us while AIC runs Shared GateUp (~130 us).
+    WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
+    const uint32_t shards = blockNum_ / worldSize_;
+    const uint32_t myPeer = blockIdx_ / shards;
+    const uint32_t myShard = blockIdx_ % shards;
+    const uint32_t tokPerShard = commonConfig_.tokenNum / shards;
+    const uint32_t tokStart = myShard * tokPerShard;
+    const uint32_t tokEnd = tokStart + tokPerShard;
+    const uint32_t topK = commonConfig_.topK;
+    const uint64_t routeAlignBytes = static_cast<uint64_t>(CalcDispatchRouteIndexAlignSize(params_.tilingData));
+    LocalTensor<int32_t> localTbl{TPosition::VECCALC, 0U, tokPerShard};
+    Duplicate<int32_t>(localTbl, 0, static_cast<int32_t>(tokPerShard));
+    SyncFuncStatic<HardEvent::V_S, EVENT_ID0>();
+    constexpr uint32_t kIdsChunk = 4096U;
+    LocalTensor<int32_t> idsUb{TPosition::VECCALC, 16U * 1024U, kIdsChunk};
+    auto* rawCounts = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.expertCountRecvPtr);
+    for (uint32_t e = 0U; e < moeExpertPerRank_; ++e) {
+        const uint32_t cnt =
+            static_cast<uint32_t>(ReadGmByPassDCache(rawCounts + e * worldSize_ + myPeer)) & 0x00FFFFFFU;
+        if (cnt == 0U) continue;
+        GlobalTensor<int32_t> maskGm;
+        maskGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
+            params_.peermemInfo.maskRecvPtr + uint64_t(e * worldSize_ + myPeer) * routeAlignBytes));
+        maskGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+        for (uint32_t off = 0U; off < cnt; off += kIdsChunk) {
+            const uint32_t take = cnt - off < kIdsChunk ? (cnt - off) : kIdsChunk;
+            SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID1>();
+            DataCopyPad(idsUb, maskGm[off],
+                        DataCopyExtParams{1U, take * uint32_t(sizeof(int32_t)), 0U, 0U, 0U},
+                        DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+            SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID1>();
+            for (uint32_t i = 0U; i < take; ++i) {
+                const uint32_t tk = static_cast<uint32_t>(idsUb.GetValue(i));
+                const uint32_t tok = tk / topK;
+                if (tok >= tokStart && tok < tokEnd) {
+                    const uint32_t k = tk - tok * topK;
+                    const uint32_t li = tok - tokStart;
+                    const uint32_t cur = static_cast<uint32_t>(localTbl.GetValue(li));
+                    const uint32_t mask = (cur & 0xFFFFU) | (1U << e);
+                    const uint32_t rep = (cur == 0U) ? k : (((cur >> 24U) & 0xFFU) < k ? ((cur >> 24U) & 0xFFU) : k);
+                    localTbl.SetValue(li, static_cast<int32_t>(mask | (e << 16U) | (rep << 24U)));
+                }
+            }
+        }
+    }
+    SyncFuncStatic<HardEvent::S_MTE3, EVENT_ID0>();
+    GlobalTensor<int32_t> tblGm;
+    tblGm.SetGlobalBuffer(dedupTable_ + uint64_t(myPeer) * commonConfig_.tokenNum + tokStart);
+    tblGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    DataCopy(tblGm, localTbl, tokPerShard);
+    SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID0>();
+    AscendC::AtomicAdd(dedupCtrl_, int32_t(1));
+    PipeBarrier<PIPE_ALL>();
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessMoeExpertStages()
 {
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
@@ -1305,6 +1426,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COUNT_EXCHANGE);
             PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
         } else if (shared_) {
+            if (dedupCombine_) {
+                BuildDedupTable();
+            }
             WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::GateUpDone), GetBlockNum());
         }
     }
@@ -1359,6 +1483,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     uint32_t wave = 0U;
     uint32_t combineBeginExpertIndex = 0U;
     uint32_t allCoreCombineExpertIndex = moeExpertPerRank_;
+    bool quietEpoch1Ready = false;
+    if constexpr (g_coreType == AIV) {
+        if ((quietUnpermute_ || postE7Unpermute_) && GetSubBlockIdx() == 0U) {
+            auto* aiv0Gen = reinterpret_cast<__gm__ int32_t*>(
+                params_.peermemInfo.rankSyncInWorldPtr + kQuietAiv0GenOffsetBytes +
+                uint64_t(blockIdx_) * RANK_SYNC_COUNTER_SLOT_BYTES);
+            quietExpectedGen_ = ReadGmByPassDCache(aiv0Gen) + 1;
+            WriteGmByPassDCache(aiv0Gen, quietExpectedGen_);
+        }
+    }
 
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 0U) {
@@ -1462,11 +1596,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         if (trainingTimer_ != nullptr) trainingTimer_->SetWave(wave);
         const uint32_t waveStartBlockIndex = startBlockIdx_;
         BindWaveScratch(wave, waveBeginPosition.globalTokenIndex);
-        // A separate consumer can overlap the first FIX retirement with
-        // the next tile. Never defer the handoff across scratch reuse.
+        // For wide hidden dim (H >= 5120), W0 Gate GEMMs completely hide ping-pong FIX_S
+        // via onAfterGate, eliminating W0:AIC_GMM2_WAIT on lagged GMM2.
         const bool overlapFirst = lagGmm2 && !slots && CombineQuantMode == COMBINE_NO_QUANT &&
                                   params_.workspaceInfo.combineRowsReady && blockNum_;
-        gmm1AddrInfo.eagerPublish = (wave == 0U && !overlapFirst) || (commonConfig_.tokenNum <= 1024U);
+        gmm1AddrInfo.eagerPublish = (wave == 0U && (!overlapFirst || k_ >= 5120U)) || (commonConfig_.tokenNum <= 1024U);
         ExpertTokenPosition waveEndPosition = ProcessGmm1Wave(
             WaveWidth(wave), gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState, persistentMmadPtr);
         if constexpr (g_coreType == AIV) {
@@ -1506,6 +1640,35 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
         waveBeginPosition = waveEndPosition;
         ++wave;
+        // Quiet-Window Pre-E_last Unpermute Drain on idle AIV0 cores (EP>4).
+        if constexpr (g_coreType == AIV) {
+            if (quietUnpermute_ && GetSubBlockIdx() == 0U &&
+                waveEndPosition.expertIdx < moeExpertPerRank_ &&
+                waveEndPosition.expertIdx >= quietEarlyExperts_) {
+                if (gmm1AddrInfo.sharedActivation) {
+                    while (activation.RunTile()) {}
+                }
+                if (!quietEpoch1Ready) {
+                    bool allArrived = true;
+                    for (uint32_t src = 0U; src < worldSize_; ++src) {
+                        auto* peerSlot = reinterpret_cast<__gm__ int32_t*>(
+                            params_.peermemInfo.rankSyncInWorldPtr + kQuietEpoch1PeerOffsetBytes) +
+                            src * INT_CACHELINE;
+                        if (ReadGmByPassDCache(peerSlot) < quietExpectedGen_) {
+                            allArrived = false;
+                            break;
+                        }
+                    }
+                    quietEpoch1Ready = allArrived;
+                }
+                if (quietEpoch1Ready) {
+                    const uint32_t maxChunks = (commonConfig_.tokenNum + 15U) / 16U / (blockNum_ * 2U) + 1U;
+                    UnpermuteQuietPhase1(tokenUnpermuteConfig_, commonConfig_, params_, moeExpertPerRank_,
+                                         quietEarlyExperts_, quietCtrl_ + INT_CACHELINE,
+                                         quietCtrl_ + 4U * INT_CACHELINE, maxChunks);
+                }
+            }
+        }
     }
 
     if (lagGmm2 && wave != 0) finishWave(wave - 1, pending);
@@ -1600,7 +1763,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmmPipeline()
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmmPipeline(
+    __gm__ int32_t* sharedXReady)
 {
 #if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
     if (sharedExpertNum_ > 0) {
@@ -1614,7 +1778,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     if (shared_) {
         if constexpr (g_coreType == AIC) {
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
-            MegaMoeSharedBF16::Projections(*shared_, *sharedResource_);
+            MegaMoeSharedBF16::Projections(*shared_, *sharedResource_, 0U, sharedXReady,
+                                           sharedXReady != nullptr ? (GetBlockNum() * 2U) : 0U);
             SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
             SetSharedFlag(SharedWaveFlag::GateUpDone, GetBlockIdx(), 1);
         } else if (GetSubBlockIdx() == 1U) {
@@ -1637,7 +1802,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     if constexpr (g_coreType == AIV) {
         PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
+        if (!postE7Unpermute_) {
+            SyncAll<true>();
+        }
     }
 
 #if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
@@ -1698,7 +1865,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 template <typename QuantOutType>
 __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const MoeStageCommonConfig& common,
                                               const Params& params, const QuantProcessConfig& config,
-                                              SharedMXPair sharedX, uint32_t resetOffset)
+                                              SharedMXPair sharedX, uint32_t resetOffset,
+                                              __gm__ int32_t* sharedXReady = nullptr)
 {
     if (params.tilingData->bf16RouteWeight || params.tilingData->bf16Dispatch ||
         params.inputScaleGmAddr || !sharedX.data || !sharedX.scale) return false;
@@ -1706,18 +1874,22 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
     const uint32_t h = common.tokenHiddenDim;
     const uint32_t scales = h / 32U;
     const uint32_t probBytes = common.topK * 4U;
+    const uint32_t probPitch = ((probBytes + 31U) / 32U) * 32U;
     const uint32_t scalePitch = config.quantScaleAlignBytes;
     const uint32_t wire = config.quantTokenScaleAlignBytes;
-    // Only full vector rows with complete 32-byte probability blocks. All
-    // other layouts retain QuantizeLocalTokens, including its masked tails.
-    if (!h || h % 256U || scales > 256U || !probBytes || probBytes > 128U || probBytes % 32U ||
+    // Only full vector rows with complete 32-byte or padded probability blocks
+    // (e.g. TopK=6/8). All other layouts retain QuantizeLocalTokens.
+    if (!h || h % 256U || scales > 256U || !probBytes || probPitch > 128U ||
         config.quantTokenAlignBytes != h || config.quantScaleNumAlignPerToken != scales ||
-        scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probBytes) return false;
+        scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probPitch) return false;
     constexpr uint32_t packetUbBytes = Catlass::Arch::Ascend950::UB_SIZE < 224U * 1024U
         ? Catlass::Arch::Ascend950::UB_SIZE : 224U * 1024U;
     constexpr uint32_t tempBytes = 2048U;
     const uint32_t span = 2U * batch * (tempBytes + wire + h * 2U);
-    const uint32_t base = span <= resetOffset ? 0U : resetOffset + DISPATCH_RESET_BATCH * 4U;
+    const bool streamGroups = sharedXReady != nullptr && job.totalJobs == 64U &&
+                              common.tokenNum > 0U && (common.tokenNum % 256U) == 0U;
+    // In streamed mode ResetSyncStatus has already drained, so UB [0, span) is free.
+    const uint32_t base = streamGroups ? 0U : (span <= resetOffset ? 0U : resetOffset + DISPATCH_RESET_BATCH * 4U);
     if (base > packetUbBytes || span > packetUbBytes - base) return false;
     const WorkRange range = TilingByJobContext(common.tokenNum, job.jobIndex, job.totalJobs, 1U);
     if (!range.count) return true;
@@ -1739,9 +1911,19 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
-    auto issue = [&](uint32_t first, uint32_t slot) __aicore__ {
-        const uint32_t n = range.count - first < batch ? range.count - first : batch;
-        const uint64_t row = uint64_t(range.start) + first;
+    auto rowForStep = [&](uint32_t step) __aicore__ -> uint64_t {
+        return streamGroups ? (uint64_t(step) * 256U + uint64_t(job.jobIndex) * batch)
+                            : (uint64_t(range.start) + uint64_t(step) * batch);
+    };
+    const uint32_t steps = streamGroups ? (common.tokenNum / 256U) : ((range.count + batch - 1U) / batch);
+    auto countForStep = [&](uint32_t step) __aicore__ -> uint32_t {
+        if (streamGroups) return batch;
+        const uint32_t first = step * batch;
+        return range.count - first < batch ? range.count - first : batch;
+    };
+    auto issue = [&](uint32_t step, uint32_t slot) __aicore__ {
+        const uint32_t n = countForStep(step);
+        const uint64_t row = rowForStep(step);
         const auto ev = slot ? EVENT_ID1 : EVENT_ID0;
         LocalTensor<bfloat16_t> input(TPosition::VECCALC, inBase + slot * batch * h * 2U, batch * h);
         WaitFlag<HardEvent::V_MTE2>(ev);
@@ -1750,19 +1932,37 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
         LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
         auto suffix = out[h + scalePitch].template ReinterpretCast<float>();
         WaitFlag<HardEvent::MTE3_MTE2>(slot ? EVENT_ID3 : EVENT_ID2);
-        DataCopyPad(suffix, probs[row * common.topK],
-                    DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
-                    DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        if (probBytes == probPitch) {
+            DataCopyPad(suffix, probs[row * common.topK],
+                        DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
+                        DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        } else {
+            for (uint32_t i = 0U; i < n; ++i) {
+                DataCopyPad(out[i * wire + h + scalePitch].template ReinterpretCast<float>(),
+                            probs[(row + i) * common.topK],
+                            DataCopyExtParams{1U, probBytes, 0U, 0U, 0U},
+                            DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+            }
+        }
         SetFlag<HardEvent::MTE2_V>(ev);
     };
     issue(0U, 0U);
     uint32_t slot = 0U;
-    for (uint32_t first = 0; first < range.count; first += batch, slot ^= 1U) {
-        if (first + batch < range.count) issue(first + batch, slot ^ 1U);
+    bool hasPendingPub = false;
+    uint32_t pendingGroup = 0U;
+    uint32_t pubSlot = 0U;
+    auto retireGroupPub = [&]() __aicore__ {
+        if (!hasPendingPub) return;
+        WaitFlag<HardEvent::MTE3_S>(pubSlot ? EVENT_ID5 : EVENT_ID4);
+        AscendC::AtomicAdd(sharedXReady + pendingGroup * INT_CACHELINE, int32_t(1));
+        hasPendingPub = false;
+    };
+    for (uint32_t step = 0; step < steps; ++step, slot ^= 1U) {
+        if (step + 1U < steps) issue(step + 1U, slot ^ 1U);
         const auto inEvent = slot ? EVENT_ID1 : EVENT_ID0;
         const auto outEvent = slot ? EVENT_ID3 : EVENT_ID2;
-        const uint16_t n = uint16_t(range.count - first < batch ? range.count - first : batch);
-        const uint64_t row = uint64_t(range.start) + first;
+        const uint16_t n = uint16_t(countForStep(step));
+        const uint64_t row = rowForStep(step);
         LocalTensor<bfloat16_t> input(TPosition::VECCALC, inBase + slot * batch * h * 2U, batch * h);
         LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
         WaitFlag<HardEvent::MTE2_V>(inEvent);
@@ -1785,7 +1985,20 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
         DataCopyPad(scale[row * scales], out[h],
                     DataCopyExtParams{n, scales, (wire - scalePitch) / 32U, 0U, 0U});
         SetFlag<HardEvent::MTE3_MTE2>(outEvent);
+        if (streamGroups) {
+            if (step == 0U) {
+                SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
+                AscendC::AtomicAdd(sharedXReady, int32_t(1));
+            } else {
+                retireGroupPub();
+                pubSlot ^= 1U;
+                SetFlag<HardEvent::MTE3_S>(pubSlot ? EVENT_ID5 : EVENT_ID4);
+                pendingGroup = step;
+                hasPendingPub = true;
+            }
+        }
     }
+    retireGroupPub();
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
@@ -1805,59 +2018,248 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
     const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedX ? shared_->mxX : SharedMXPair{};
-    bool batched = false;
-    if constexpr (g_coreType == AIV && TopkWeightsPrefetch && QuantMode != E2M1_QUANT &&
-                  Std::IsSame<TopkWeightsType, float>::value && sizeof(ActivationType) == 1) {
-        batched = TryQuantizePacketBatch<QuantOutType>(aivJob_, commonConfig_, params_, quantProcessConfig_,
-                                                       sharedX, resetOffset);
-    }
-    if (!batched && TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
-        QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
-            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
-    } else if (!batched) {
-        QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
-            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
-    }
-    if (!shared_) {
-        GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
-                                         sendMaskScratch_, trainingTimer_);
-    } else if constexpr (g_coreType == AIV) {
-        if (GetSubBlockIdx() == 0U) {
-            for (uint32_t g = GetBlockIdx() / 2; g < CeilDiv(shared_->m, tokenUnpermuteConfig_.sharedDownRows); g += GetBlockNum()) {
-                WriteGmByPassDCache(tokenUnpermuteConfig_.sharedDownReady + g * INT_CACHELINE, 0);
-            }
-            for (uint32_t i = 0; i < uint32_t(SharedWaveFlag::Count); ++i) {
-                SetSharedFlag(static_cast<SharedWaveFlag>(i), GetBlockIdx() / 2, 0);
-            }
-        }
-    }
-    ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
-    if (sharedExpertNum_ > 0) {
-        // 可选：为共享专家拆分连续布局的输入数据与 scale。
-        PrepareSharedExpertInput<ActivationType, QuantScaleOutType, 1U>(
-            aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
-    } else {
+    constexpr uint32_t kStreamBatch = 4U;
+    constexpr uint32_t kStreamTempBytes = 2048U;
+    constexpr uint32_t kStreamUbCap = Catlass::Arch::Ascend950::UB_SIZE < 224U * 1024U
+        ? Catlass::Arch::Ascend950::UB_SIZE : 224U * 1024U;
+    const uint32_t h = commonConfig_.tokenHiddenDim;
+    const uint32_t scales = h / 32U;
+    const uint32_t probBytes = commonConfig_.topK * 4U;
+    const uint32_t probPitch = ((probBytes + 31U) / 32U) * 32U;
+    const uint32_t scalePitch = quantProcessConfig_.quantScaleAlignBytes;
+    const uint32_t wire = quantProcessConfig_.quantTokenScaleAlignBytes;
+    const uint32_t streamSpan = 2U * kStreamBatch * (kStreamTempBytes + wire + h * 2U);
+    // Launch-wide invariant identical on AIC and AIV: stream 256-row M-groups
+    // from AIV packet quantization directly into AIC_SHARED_GATE_UP so AIC
+    // starts after group 0 (~7 us) instead of waiting 30-66 us for all tokens.
+    const bool streamSharedX =
+        TopkWeightsPrefetch && QuantMode != E2M1_QUANT &&
+        Std::IsSame<TopkWeightsType, float>::value && sizeof(ActivationType) == 1 &&
+        shared_ != nullptr && sharedExpertNum_ == 0U &&
+        shared_->useRoutedQuantizedX && shared_->mxX.data && shared_->mxX.scale && shared_->mxW2.data &&
+        shared_->m == commonConfig_.tokenNum &&
+        !params_.tilingData->bf16RouteWeight && !params_.tilingData->bf16Dispatch && !params_.inputScaleGmAddr &&
+        GetBlockNum() == 32U && commonConfig_.tokenNum > 0U && (commonConfig_.tokenNum % 256U) == 0U &&
+        h > 0U && (h % 256U) == 0U && scales <= 256U && probBytes > 0U && probPitch <= 128U &&
+        quantProcessConfig_.quantTokenAlignBytes == h &&
+        quantProcessConfig_.quantScaleNumAlignPerToken == scales &&
+        scalePitch == ((scales + 31U) / 32U) * 32U &&
+        wire == h + scalePitch + probPitch &&
+        streamSpan <= kStreamUbCap;
+    // F3_PIPE: Pre-Combine Rank-Level Dedup for EP<=4 (network-bound Combine over <=3 HCCS links).
+    const bool dedupCombine =
+        streamSharedX &&
+        CombineQuantMode == COMBINE_NO_QUANT &&
+        TopkWeightsPrefetch &&
+        !UseDecodeRailRouting(params_.tilingData) &&
+        params_.tilingData->scratchWaveSlots == 0U &&
+        (commonConfig_.worldSize == 2U || commonConfig_.worldSize == 4U) &&
+        moeExpertPerRank_ >= 2U && moeExpertPerRank_ <= 16U &&
+        (commonConfig_.worldSize * moeExpertPerRank_) <= 64U &&
+        commonConfig_.topK >= 2U && commonConfig_.topK <= 16U &&
+        (commonConfig_.tokenNum % 32U) == 0U &&
+        (commonConfig_.tokenNum / (32U / commonConfig_.worldSize)) <= 4096U &&
+        h >= 256U && h <= 7168U && (h % 128U == 0U) &&
+        (uint64_t(commonConfig_.topK) + 2U) * h * sizeof(bfloat16_t) <= 116U * 1024U &&
+        (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) &&
+        ForwardCombinePendingPeers::CanDefer(commonConfig_.worldSize);
+    dedupCombine_ = dedupCombine;
+    // F2: Quiet-Window Pre-E_last L2-Hot Unpermute Drain for EP>4 (H <= 5120).
+    const bool quietUnpermute =
+        !dedupCombine &&
+        streamSharedX &&
+        CombineQuantMode == COMBINE_NO_QUANT &&
+        TopkWeightsPrefetch &&
+        commonConfig_.worldSize <= 8U &&
+        moeExpertPerRank_ >= 6U &&
+        commonConfig_.topK >= 2U && commonConfig_.topK <= 16U &&
+        h <= 5120U && (h % 128U == 0U) &&
+        (uint64_t(commonConfig_.topK) + 2U) * h * sizeof(bfloat16_t) <= 116U * 1024U &&
+        (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) &&
+        ForwardCombinePendingPeers::CanDefer(commonConfig_.worldSize);
+    // WF4_EARLY: Decoupled Post-E_last-SwiGLU E0..E_{L-2} Unpermute Drain for EP>4 wide-H (H > 5120).
+    const bool postE7Unpermute =
+        !dedupCombine &&
+        !quietUnpermute &&
+        streamSharedX &&
+        CombineQuantMode == COMBINE_NO_QUANT &&
+        TopkWeightsPrefetch &&
+        commonConfig_.worldSize <= 8U &&
+        moeExpertPerRank_ >= 2U &&
+        commonConfig_.topK >= 2U && commonConfig_.topK <= 16U &&
+        h > 5120U && h <= 7168U && (h % 128U == 0U) &&
+        (uint64_t(commonConfig_.topK) + 2U) * h * sizeof(bfloat16_t) <= 116U * 1024U &&
+        (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) &&
+        ForwardCombinePendingPeers::CanDefer(commonConfig_.worldSize);
+    quietUnpermute_ = quietUnpermute;
+    postE7Unpermute_ = postE7Unpermute;
+    quietEarlyExperts_ = postE7Unpermute ? (moeExpertPerRank_ - 1U) : (quietUnpermute ? (moeExpertPerRank_ / 2U) : 0U);
+    if (streamSharedX) {
+        const uint32_t groups = CeilDiv(shared_->m, tokenUnpermuteConfig_.sharedDownRows);
+        auto* sharedXReady = tokenUnpermuteConfig_.sharedDownReady + groups * INT_CACHELINE;
+        const uint64_t worldTokens = uint64_t(commonConfig_.worldSize) * commonConfig_.tokenNum;
+        dedupCtrl_ = sharedXReady + groups * INT_CACHELINE;
+        dedupTable_ = dedupCtrl_ + 4U * INT_CACHELINE;
+        dedupAccState_ = dedupTable_ + worldTokens;
+        dedupAccRow0_ = dedupAccState_ + worldTokens;
+        dedupAccRow1_ = dedupAccRow0_ + worldTokens;
+        quietCtrl_ = sharedXReady + groups * INT_CACHELINE;
         if constexpr (g_coreType == AIV) {
+            if (GetSubBlockIdx() == 0U) {
+                for (uint32_t g = GetBlockIdx() / 2; g < groups; g += GetBlockNum()) {
+                    WriteGmByPassDCache(tokenUnpermuteConfig_.sharedDownReady + g * INT_CACHELINE, 0);
+                    WriteGmByPassDCache(sharedXReady + g * INT_CACHELINE, 0);
+                }
+                for (uint32_t i = 0; i < uint32_t(SharedWaveFlag::Count); ++i) {
+                    SetSharedFlag(static_cast<SharedWaveFlag>(i), GetBlockIdx() / 2, 0);
+                }
+                if ((dedupCombine_ || quietUnpermute_ || postE7Unpermute_) && GetBlockIdx() / 2U < 4U) {
+                    WriteGmByPassDCache(dedupCtrl_ + (GetBlockIdx() / 2U) * INT_CACHELINE, 0);
+                }
+            }
+            ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
+            if (dedupCombine_) {
+                const uint64_t perCore = worldTokens / aivJob_.totalJobs;
+                const uint32_t cap = static_cast<uint32_t>(resetBatchElementCount_) & ~7U;
+                if (cap >= 8U && (worldTokens % aivJob_.totalJobs) == 0U && (perCore & 7U) == 0U) {
+                    SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
+                    Duplicate<int32_t>(resetTensor_, 0, cap);
+                    SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
+                    GlobalTensor<int32_t> stateGm;
+                    stateGm.SetGlobalBuffer(dedupAccState_ + uint64_t(aivJob_.jobIndex) * perCore);
+                    stateGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+                    for (uint64_t off = 0U; off < perCore; off += cap) {
+                        const uint32_t n = perCore - off < cap ? static_cast<uint32_t>(perCore - off) : cap;
+                        DataCopy(stateGm[off], resetTensor_, n);
+                    }
+                } else {
+                    for (uint64_t idx = aivJob_.jobIndex; idx < worldTokens; idx += aivJob_.totalJobs) {
+                        WriteGmByPassDCache(dedupAccState_ + idx, 0);
+                    }
+                }
+            } else if ((quietUnpermute_ || postE7Unpermute_) && GetSubBlockIdx() == 0U) {
+                const uint32_t w = GetBlockIdx() / 2U;
+                auto* earlyMask = quietCtrl_ + 4U * INT_CACHELINE;
+                const uint32_t perCore = commonConfig_.tokenNum / GetBlockNum();
+                const uint32_t cap = static_cast<uint32_t>(resetBatchElementCount_) & ~7U;
+                if (cap >= 8U && (perCore & 7U) == 0U) {
+                    SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
+                    Duplicate<int32_t>(resetTensor_, 0, cap);
+                    SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
+                    GlobalTensor<int32_t> maskGm;
+                    maskGm.SetGlobalBuffer(earlyMask + uint64_t(w) * perCore);
+                    maskGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                    for (uint32_t off = 0U; off < perCore; off += cap) {
+                        const uint32_t n = perCore - off < cap ? (perCore - off) : cap;
+                        DataCopy(maskGm[off], resetTensor_, n);
+                    }
+                } else {
+                    for (uint32_t t = w; t < commonConfig_.tokenNum; t += GetBlockNum()) {
+                        WriteGmByPassDCache(earlyMask + t, 0);
+                    }
+                }
+            }
             PipeBarrier<PIPE_ALL>();
         }
-    }
-    SyncAll<false>();  // AIC 等待 AIV 完成输入准备与 flag 清零后再进入计算
+        SyncAll<false>();  // All flags & sync buffers cleared before AIC begins streaming
+        if constexpr (g_coreType == AIV) {
+            TryQuantizePacketBatch<QuantOutType>(aivJob_, commonConfig_, params_, quantProcessConfig_,
+                                                 sharedX, resetOffset, sharedXReady);
+            // AIV-only barrier ensures all 64 AIVs finished writing quantTokenScalePtr
+            // packets before AIV1 executes CrossRankSyncInWorldSize, without blocking AIC.
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+        }
+        ProcessGmmPipeline(sharedXReady);
+    } else {
+        bool batched = false;
+        if constexpr (g_coreType == AIV && TopkWeightsPrefetch && QuantMode != E2M1_QUANT &&
+                      Std::IsSame<TopkWeightsType, float>::value && sizeof(ActivationType) == 1) {
+            batched = TryQuantizePacketBatch<QuantOutType>(aivJob_, commonConfig_, params_, quantProcessConfig_,
+                                                           sharedX, resetOffset);
+        }
+        if (!batched && TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
+            QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
+                aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
+        } else if (!batched) {
+            QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
+                aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
+        }
+        if (!shared_) {
+            GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
+                                             sendMaskScratch_, trainingTimer_);
+        } else if constexpr (g_coreType == AIV) {
+            if (GetSubBlockIdx() == 0U) {
+                for (uint32_t g = GetBlockIdx() / 2; g < CeilDiv(shared_->m, tokenUnpermuteConfig_.sharedDownRows); g += GetBlockNum()) {
+                    WriteGmByPassDCache(tokenUnpermuteConfig_.sharedDownReady + g * INT_CACHELINE, 0);
+                }
+                for (uint32_t i = 0; i < uint32_t(SharedWaveFlag::Count); ++i) {
+                    SetSharedFlag(static_cast<SharedWaveFlag>(i), GetBlockIdx() / 2, 0);
+                }
+            }
+        }
+        ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
+        if (sharedExpertNum_ > 0) {
+            // 可选：为共享专家拆分连续布局的输入数据与 scale。
+            PrepareSharedExpertInput<ActivationType, QuantScaleOutType, 1U>(
+                aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
+        } else {
+            if constexpr (g_coreType == AIV) {
+                PipeBarrier<PIPE_ALL>();
+            }
+        }
+        SyncAll<false>();  // AIC 等待 AIV 完成输入准备与 flag 清零后再进入计算
 
-    ProcessGmmPipeline();
+        ProcessGmmPipeline();
+    }
 
     // 阶段 3：等待所有 rank 的 Combine 发送完成，再执行本卡 Unpermute。
     if constexpr (g_coreType == AIV) {
-        exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
-        {
-            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_FINAL_CROSS_RANK_WAIT);
-            CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
-        }
-        exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
-        {
-            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
-            UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
-            UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
-                tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+        if (postE7Unpermute_) {
+            auto* e7Arrived = quietCtrl_ + 2U * INT_CACHELINE;
+            if (GetSubBlockIdx() == 1U) {
+                exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
+                const AivJobContext routeJob{blockIdx_, blockNum_};
+                {
+                    MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_FINAL_CROSS_RANK_WAIT);
+                    CrossRankSyncInWorldSize<true>(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_,
+                                                   routeJob, GetBlockIdx() - GetSubBlockIdx(),
+                                                   SharedFlag(SharedWaveFlag::RoutedTilePending));
+                }
+                if (blockIdx_ == 0U) {
+                    WriteGmByPassDCache(e7Arrived, int32_t(1));
+                }
+            } else {
+                UnpermutePostE7Phase1(tokenUnpermuteConfig_, commonConfig_, params_, moeExpertPerRank_,
+                                      quietEarlyExperts_, quietExpectedGen_, kQuietEpoch1PeerOffsetBytes,
+                                      quietCtrl_ + INT_CACHELINE, e7Arrived, quietCtrl_ + 4U * INT_CACHELINE);
+            }
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+            exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
+            {
+                MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
+                UnpermuteQuietPhase2(tokenUnpermuteConfig_, commonConfig_, params_, quietCtrl_ + 4U * INT_CACHELINE);
+            }
+        } else {
+            exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
+            {
+                MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_FINAL_CROSS_RANK_WAIT);
+                CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+            }
+            exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
+            {
+                MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
+                if (dedupCombine_) {
+                    UnpermuteDedupY(tokenUnpermuteConfig_, commonConfig_, params_);
+                } else if (quietUnpermute_) {
+                    UnpermuteQuietPhase2(tokenUnpermuteConfig_, commonConfig_, params_, quietCtrl_ + 4U * INT_CACHELINE);
+                } else {
+                    UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
+                    UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
+                        tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+                }
+            }
         }
     }
     // 恢复入口时保存的溢出模式。

@@ -27,6 +27,15 @@ __aicore__ inline uint32_t SharedDw1SplitTail(uint32_t dw2, uint32_t dw1, uint32
     return tail <= dw1 && 2U * tail <= cores ? tail : 0U;
 }
 
+__aicore__ inline uint32_t SharedDw1SplitFactor(uint32_t dw2, uint32_t dw1, uint32_t cores)
+{
+    const uint32_t tail = (dw2 + dw1) % cores;
+    if (!tail || tail > dw1) return 1U;
+    if (4U * tail <= cores) return 4U;
+    if (2U * tail <= cores) return 2U;
+    return 1U;
+}
+
 // Split only the last physical expert's share of the final cross-expert round.
 // k is the padded reduction length, independent of the physical MX pitch.
 template <class Rows>

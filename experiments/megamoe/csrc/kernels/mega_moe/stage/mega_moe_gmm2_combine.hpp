@@ -412,6 +412,375 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
     }
 }
 
+#ifdef DEEPEP_MEGAMOE_UDMA
+__aicore__ inline uint32_t Popcount16(uint32_t x)
+{
+    x = (x & 0x5555U) + ((x >> 1U) & 0x5555U);
+    x = (x & 0x3333U) + ((x >> 2U) & 0x3333U);
+    x = (x & 0x0F0FU) + ((x >> 4U) & 0x0F0FU);
+    return (x + (x >> 8U)) & 0x1FU;
+}
+
+__simd_vf__ inline void AddBf16PairToFp32(__ubuf__ float* dstAcc, __ubuf__ const bfloat16_t* a,
+                                          __ubuf__ const bfloat16_t* b, uint32_t hidden)
+{
+    static constexpr Reg::CastTrait toFloat = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                               Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+    uint32_t remaining = hidden / 2U;
+    for (uint16_t i = 0; i < hidden / 128U; ++i) {
+        const uint32_t col = i * 128U;
+        auto mask = Reg::UpdateMask<float>(remaining);
+        Reg::RegTensor<bfloat16_t> ra0, ra1, rb0, rb1;
+        Reg::RegTensor<float> fa0, fa1, fb0, fb1;
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(ra0, const_cast<__ubuf__ bfloat16_t*>(a + col));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(ra1, const_cast<__ubuf__ bfloat16_t*>(a + col + 64U));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(rb0, const_cast<__ubuf__ bfloat16_t*>(b + col));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(rb1, const_cast<__ubuf__ bfloat16_t*>(b + col + 64U));
+        Reg::Cast<float, bfloat16_t, toFloat>(fa0, ra0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(fa1, ra1, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(fb0, rb0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(fb1, rb1, mask);
+        Reg::Add(fa0, fa0, fb0, mask);
+        Reg::Add(fa1, fa1, fb1, mask);
+        Reg::DataCopy<float, Reg::StoreDist::DIST_NORM_B32>(dstAcc + col, fa0, mask);
+        Reg::DataCopy<float, Reg::StoreDist::DIST_NORM_B32>(dstAcc + col + 64U, fa1, mask);
+    }
+}
+
+__simd_vf__ inline void AddBf16PairToBf16(__ubuf__ bfloat16_t* dst, __ubuf__ const bfloat16_t* a,
+                                          __ubuf__ const bfloat16_t* b, uint32_t hidden)
+{
+    static constexpr Reg::CastTrait toFloat = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                               Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+    static constexpr Reg::CastTrait toBf16 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
+                                              Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    uint32_t remaining = hidden / 2U;
+    for (uint16_t i = 0; i < hidden / 128U; ++i) {
+        const uint32_t col = i * 128U;
+        auto mask = Reg::UpdateMask<float>(remaining);
+        Reg::RegTensor<bfloat16_t> ra0, ra1, rb0, rb1, out0, out1;
+        Reg::RegTensor<float> fa0, fa1, fb0, fb1;
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(ra0, const_cast<__ubuf__ bfloat16_t*>(a + col));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(ra1, const_cast<__ubuf__ bfloat16_t*>(a + col + 64U));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(rb0, const_cast<__ubuf__ bfloat16_t*>(b + col));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(rb1, const_cast<__ubuf__ bfloat16_t*>(b + col + 64U));
+        Reg::Cast<float, bfloat16_t, toFloat>(fa0, ra0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(fa1, ra1, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(fb0, rb0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(fb1, rb1, mask);
+        Reg::Add(fa0, fa0, fb0, mask);
+        Reg::Add(fa1, fa1, fb1, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(out0, fa0, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(out1, fa1, mask);
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, out0, mask);
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col + 64U, out1, mask);
+    }
+}
+
+__simd_vf__ inline void AccumBf16IntoFp32(__ubuf__ float* acc, __ubuf__ const bfloat16_t* b, uint32_t hidden)
+{
+    static constexpr Reg::CastTrait toFloat = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                               Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+    uint32_t remaining = hidden / 2U;
+    for (uint16_t i = 0; i < hidden / 128U; ++i) {
+        const uint32_t col = i * 128U;
+        auto mask = Reg::UpdateMask<float>(remaining);
+        Reg::RegTensor<bfloat16_t> rb0, rb1;
+        Reg::RegTensor<float> fa0, fa1, fb0, fb1;
+        Reg::DataCopy<float, Reg::LoadDist::DIST_NORM>(fa0, acc + col);
+        Reg::DataCopy<float, Reg::LoadDist::DIST_NORM>(fa1, acc + col + 64U);
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(rb0, const_cast<__ubuf__ bfloat16_t*>(b + col));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(rb1, const_cast<__ubuf__ bfloat16_t*>(b + col + 64U));
+        Reg::Cast<float, bfloat16_t, toFloat>(fb0, rb0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(fb1, rb1, mask);
+        Reg::Add(fa0, fa0, fb0, mask);
+        Reg::Add(fa1, fa1, fb1, mask);
+        Reg::DataCopy<float, Reg::StoreDist::DIST_NORM_B32>(acc + col, fa0, mask);
+        Reg::DataCopy<float, Reg::StoreDist::DIST_NORM_B32>(acc + col + 64U, fa1, mask);
+    }
+}
+
+__simd_vf__ inline void AccumBf16IntoFp32ToBf16(__ubuf__ bfloat16_t* dst, __ubuf__ const float* acc,
+                                                __ubuf__ const bfloat16_t* b, uint32_t hidden)
+{
+    static constexpr Reg::CastTrait toFloat = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                               Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+    static constexpr Reg::CastTrait toBf16 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
+                                              Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    uint32_t remaining = hidden / 2U;
+    for (uint16_t i = 0; i < hidden / 128U; ++i) {
+        const uint32_t col = i * 128U;
+        auto mask = Reg::UpdateMask<float>(remaining);
+        Reg::RegTensor<bfloat16_t> rb0, rb1, out0, out1;
+        Reg::RegTensor<float> fa0, fa1, fb0, fb1;
+        Reg::DataCopy<float, Reg::LoadDist::DIST_NORM>(fa0, const_cast<__ubuf__ float*>(acc + col));
+        Reg::DataCopy<float, Reg::LoadDist::DIST_NORM>(fa1, const_cast<__ubuf__ float*>(acc + col + 64U));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(rb0, const_cast<__ubuf__ bfloat16_t*>(b + col));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(rb1, const_cast<__ubuf__ bfloat16_t*>(b + col + 64U));
+        Reg::Cast<float, bfloat16_t, toFloat>(fb0, rb0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(fb1, rb1, mask);
+        Reg::Add(fa0, fa0, fb0, mask);
+        Reg::Add(fa1, fa1, fb1, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(out0, fa0, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(out1, fa1, mask);
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, out0, mask);
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col + 64U, out1, mask);
+    }
+}
+
+// Pipelined Double-Buffered Zero-Extra-HBM FP32 Pre-Combine Rank-Level Dedup (Surgery F3_PIPE):
+// Each wave performs O(1) work per token (zero E_last pile-up even when m=8..16!).
+// For m >= 3 duplicates of (peer, tok), the running FP32 sum is stored across the two
+// already-allocated BF16 rows (gmm2[r0], gmm2[r1]) in L2-cached GM, keeping single-round
+// FP32 accuracy with zero extra HBM allocation.
+__aicore__ __attribute__((noinline)) inline void CombineWaveTokenRangeDedup(const MoeStageCommonConfig& common,
+                                                  const WaveCombineBufferConfig& bufferConfig,
+                                                  WaveCombineScratch& scratch, const Params& params,
+                                                  uint32_t expertIdx, uint64_t logicalBase, uint32_t tokenCount,
+                                                  uint32_t metaInfoUbTokenOffset,
+                                                  ForwardCombinePendingPeers* asyncUrmaPeers,
+                                                  __gm__ int32_t* dedupTable, __gm__ int32_t* accState,
+                                                  __gm__ int32_t* accRow0, __gm__ int32_t* accRow1)
+{
+    if constexpr (g_coreType == AIC) return;
+    if (tokenCount == 0U) return;
+
+    const uint32_t h = common.tokenHiddenDim;
+    const uint32_t halfH = h / 2U;
+    const uint32_t topK = common.topK;
+    const uint32_t rowBytes = bufferConfig.rowBytes;
+    const uint64_t gmRemoteBaseOffset =
+        static_cast<uint64_t>(params.peermemInfo.combineSendPtr - params.peermemInfo.rankSyncInWorldPtr);
+    auto* dstWin = GetRankWinAddrWithOffset(g_winRankAddr_, common.rankId, gmRemoteBaseOffset);
+    auto* gmm2Base = params.workspaceInfo.gmm2MmadResPtr;
+    const uint32_t qp = ForwardUdmaQueueForOwner(params, GetBlockIdx() / GetTaskRation());
+    const bool widePeers = common.worldSize > ForwardCombinePendingPeers::kWordBits;
+    auto records = scratch.metaInfoTensor[metaInfoUbTokenOffset * META_INFO_SIZE];
+
+    GlobalTensor<bfloat16_t> gmm2Read, gmm2FinalWrite, localCombineDst;
+    GlobalTensor<float> gmm2AccRead, gmm2AccWrite;
+    gmm2Read.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gmm2Base));
+    gmm2FinalWrite.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gmm2Base));
+    gmm2AccRead.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gmm2Base));
+    gmm2AccWrite.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gmm2Base));
+    localCombineDst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    gmm2Read.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    gmm2FinalWrite.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    gmm2AccRead.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    gmm2AccWrite.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    localCombineDst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+
+    // 2 completely disjoint UB slots inside [WAVE_COMBINE_UB_BASE = 64 KiB, 184 KiB).
+    // Each slot holds [accUb: 4*h][inAUb: 2*h][inBUb: 2*h] = 8*h bytes (2 slots <= 112 KiB for h <= 7168).
+    const uint32_t slotBytes = h * 8U;
+    const uint32_t batchWqes = scratch.burst16 ? 16U : 4U;
+
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    uint32_t slot = 0U;
+
+    for (uint32_t bStart = 0U; bStart < tokenCount; bStart += 32U) {
+        const uint32_t subN = tokenCount - bStart < 32U ? (tokenCount - bStart) : 32U;
+        uint8_t sendPeer[32];
+        uint8_t repSlotArr[32];
+        uint8_t needRemote[32];
+        uint32_t tokArr[32];
+        uint32_t stateIdxArr[32];
+        int32_t stateValArr[32];
+        uint32_t stateCnt = 0U;
+        bool usedUb = false;
+        bool needDdrBarrier = false;
+
+        for (uint32_t i = 0U; i < subN; ++i) {
+            const auto route = CombineImpl::LoadCombineTokenRoute(records, bStart + i);
+            const uint32_t peer = route.dstRankId;
+            const uint32_t tok = route.tokenIdx;
+            tokArr[i] = tok;
+            const uint32_t idx = peer * common.tokenNum + tok;
+            const uint32_t info = static_cast<uint32_t>(dedupTable[idx]);
+            const uint32_t mask = info & 0xFFFFU;
+            const uint32_t maxE = (info >> 16U) & 0xFFU;
+            const uint32_t repSlot = (info >> 24U) & 0xFFU;
+            const uint64_t curRow = logicalBase + bStart + i;
+
+            const uint32_t m = Popcount16(mask);
+            if (m <= 1U) {
+                if (peer == common.rankId) {
+                    const auto ev = slot ? EVENT_ID1 : EVENT_ID0;
+                    const uint32_t base = WAVE_COMBINE_UB_BASE + slot * slotBytes;
+                    LocalTensor<bfloat16_t> inBUb{TPosition::VECCALC, base + h * 6U, h};
+                    WaitFlag<HardEvent::MTE3_MTE2>(ev);
+                    DataCopy(inBUb, gmm2Read[curRow * h], h);
+                    SetFlag<HardEvent::MTE2_MTE3>(ev);
+                    WaitFlag<HardEvent::MTE2_MTE3>(ev);
+                    DataCopy(localCombineDst[(uint64_t(tok) * topK + repSlot) * h], inBUb, h);
+                    SetFlag<HardEvent::MTE3_MTE2>(ev);
+                    slot ^= 1U;
+                    usedUb = true;
+                    needRemote[i] = 0U;
+                } else {
+                    sendPeer[i] = static_cast<uint8_t>(peer);
+                    repSlotArr[i] = static_cast<uint8_t>(repSlot);
+                    needRemote[i] = 1U;
+                }
+                continue;
+            }
+
+            const uint32_t stepIdx = Popcount16(mask & ((1U << expertIdx) - 1U));
+            if (stepIdx == 0U) {
+                WriteGmByPassDCache(accRow0 + idx, static_cast<int32_t>(curRow));
+                stateIdxArr[stateCnt] = idx;
+                stateValArr[stateCnt] = 1;
+                ++stateCnt;
+                needDdrBarrier = true;
+                needRemote[i] = 0U;
+                continue;
+            }
+
+            // Wait for previous local expert of (peer, tok) to publish its state.
+            int32_t st = ReadGmByPassDCache(accState + idx);
+            while (st < static_cast<int32_t>(stepIdx)) {
+                int64_t startCycle = AscendC::GetSystemCycle();
+                while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {}
+                st = ReadGmByPassDCache(accState + idx);
+            }
+            const uint64_t r0 = static_cast<uint64_t>(ReadGmByPassDCache(accRow0 + idx));
+            const uint64_t r1 = (stepIdx >= 2U) ? static_cast<uint64_t>(ReadGmByPassDCache(accRow1 + idx)) : 0U;
+
+            const auto ev = slot ? EVENT_ID1 : EVENT_ID0;
+            const uint32_t base = WAVE_COMBINE_UB_BASE + slot * slotBytes;
+            LocalTensor<float> accUb{TPosition::VECCALC, base, h};
+            LocalTensor<bfloat16_t> inAUb{TPosition::VECCALC, base + h * 4U, h};
+            LocalTensor<bfloat16_t> inBUb{TPosition::VECCALC, base + h * 6U, h};
+            auto* accPtr = reinterpret_cast<__ubuf__ float*>(accUb.GetPhyAddr());
+            auto* inAPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(inAUb.GetPhyAddr());
+            auto* inBPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(inBUb.GetPhyAddr());
+
+            WaitFlag<HardEvent::MTE3_MTE2>(ev);
+            if (stepIdx == 1U) {
+                DataCopy(inAUb, gmm2Read[r0 * h], h);
+                DataCopy(inBUb, gmm2Read[curRow * h], h);
+            } else {
+                DataCopy(accUb[0], gmm2AccRead[r0 * halfH], halfH);
+                DataCopy(accUb[halfH], gmm2AccRead[r1 * halfH], halfH);
+                DataCopy(inBUb, gmm2Read[curRow * h], h);
+            }
+            SetFlag<HardEvent::MTE2_V>(ev);
+            WaitFlag<HardEvent::MTE2_V>(ev);
+
+            const bool isFinal = (expertIdx == maxE);
+            if (isFinal) {
+                if (stepIdx == 1U) {
+                    __VEC_SCOPE__ { AddBf16PairToBf16(inBPtr, inAPtr, inBPtr, h); }
+                } else {
+                    __VEC_SCOPE__ { AccumBf16IntoFp32ToBf16(inBPtr, accPtr, inBPtr, h); }
+                }
+                SetFlag<HardEvent::V_MTE3>(ev);
+                WaitFlag<HardEvent::V_MTE3>(ev);
+                if (peer == common.rankId) {
+                    DataCopy(localCombineDst[(uint64_t(tok) * topK + repSlot) * h], inBUb, h);
+                    needRemote[i] = 0U;
+                } else {
+                    DataCopy(gmm2FinalWrite[curRow * h], inBUb, h);
+                    needDdrBarrier = true;
+                    sendPeer[i] = static_cast<uint8_t>(peer);
+                    repSlotArr[i] = static_cast<uint8_t>(repSlot);
+                    needRemote[i] = 1U;
+                }
+            } else {
+                if (stepIdx == 1U) {
+                    __VEC_SCOPE__ { AddBf16PairToFp32(accPtr, inAPtr, inBPtr, h); }
+                    SetFlag<HardEvent::V_MTE3>(ev);
+                    WaitFlag<HardEvent::V_MTE3>(ev);
+                    DataCopy(gmm2AccWrite[r0 * halfH], accUb[0], halfH);
+                    DataCopy(gmm2AccWrite[curRow * halfH], accUb[halfH], halfH);
+                    WriteGmByPassDCache(accRow1 + idx, static_cast<int32_t>(curRow));
+                } else {
+                    __VEC_SCOPE__ { AccumBf16IntoFp32(accPtr, inBPtr, h); }
+                    SetFlag<HardEvent::V_MTE3>(ev);
+                    WaitFlag<HardEvent::V_MTE3>(ev);
+                    DataCopy(gmm2AccWrite[r0 * halfH], accUb[0], halfH);
+                    DataCopy(gmm2AccWrite[r1 * halfH], accUb[halfH], halfH);
+                }
+                stateIdxArr[stateCnt] = idx;
+                stateValArr[stateCnt] = static_cast<int32_t>(stepIdx + 1U);
+                ++stateCnt;
+                needDdrBarrier = true;
+                needRemote[i] = 0U;
+            }
+            SetFlag<HardEvent::MTE3_MTE2>(ev);
+            slot ^= 1U;
+            usedUb = true;
+        }
+
+        if (usedUb) {
+            SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
+        }
+        if (needDdrBarrier) {
+            DataSyncBarrier<MemDsbT::DDR>();
+        }
+        for (uint32_t q = 0U; q < stateCnt; ++q) {
+            WriteGmByPassDCache(accState + stateIdxArr[q], stateValArr[q]);
+        }
+
+        // Pass 2: batched URMA PUTs grouped by consecutive destination peer,
+        // coalescing contiguous (srcRow, targetRow) runs when possible.
+        for (uint32_t i = 0U; i < subN;) {
+            if (!needRemote[i]) {
+                ++i;
+                continue;
+            }
+            const uint32_t peer = sendPeer[i];
+            uint32_t j = i;
+            uint32_t runCount = 0U;
+            while (j < subN && (!needRemote[j] || sendPeer[j] == peer)) {
+                if (needRemote[j]) ++runCount;
+                ++j;
+            }
+            aclshmemx_submit_state_t pending{};
+            uint32_t emitted = 0U;
+            for (uint32_t idx = i; idx < j;) {
+                if (!needRemote[idx]) {
+                    ++idx;
+                    continue;
+                }
+                const uint64_t targetRow = uint64_t(tokArr[idx]) * topK + repSlotArr[idx];
+                uint32_t end = idx + 1U;
+                while (end < j && needRemote[end] &&
+                       (uint64_t(tokArr[end]) * topK + repSlotArr[end]) == targetRow + (end - idx)) {
+                    ++end;
+                }
+                const uint32_t contig = end - idx;
+                emitted += contig;
+                auto* destination = dstWin + targetRow * rowBytes;
+                auto* source = gmm2Base + (logicalBase + bStart + idx) * rowBytes;
+                const uint32_t bytes = contig * rowBytes;
+                auto* wqe = params.workspaceInfo.savedRoutesPtr ? scratch.wqeScratch : nullptr;
+                if (!wqe || (pending.pending_count == 0U && emitted == runCount)) {
+                    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S>(destination, source, nullptr, bytes, peer, qp);
+                } else if (pending.pending_count + 1U == batchWqes || emitted == runCount) {
+                    aclshmemx_udma_qp_put_nbi<uint8_t>(destination, source, wqe, bytes, peer, qp, EVENT_ID7,
+                                                       aclshmemx_submit_t(pending));
+                } else {
+                    aclshmemx_udma_qp_put_nbi<uint8_t>(destination, source, wqe, bytes, peer, qp, EVENT_ID7,
+                                                       aclshmemx_defer_t(pending));
+                }
+                idx = end;
+            }
+            if (asyncUrmaPeers != nullptr) {
+                if (widePeers) asyncUrmaPeers->Mark<true>(peer);
+                else asyncUrmaPeers->Mark<false>(peer);
+            } else {
+                aclshmemx_udma_qp_quiet(static_cast<int>(peer), qp);
+            }
+            i = j;
+        }
+    }
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+}
+#endif
+
 // Prefetch, FIX batching and the blocking wait must agree, including on the last partial group.
 template <typename Config>
 __aicore__ inline int32_t Gmm2InputTarget(const Config& config, uint32_t group)

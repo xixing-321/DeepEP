@@ -207,6 +207,7 @@ struct StagedBackwardWavePlan {
     MEGAMOE_BWD_WAVE_HD inline void ForEachDhpRow(uint32_t lane, uint32_t columns, uint32_t startBlock,
                                                   Visit visit) const
     {
+        const bool colMajorSwizzle = columns <= 7U && columns <= cores;
         for (uint32_t begin = 0; begin < tiles;) {
             const uint32_t count = SliceTiles(begin);
             const uint32_t teams = count < cores ? count : cores;
@@ -214,15 +215,19 @@ struct StagedBackwardWavePlan {
             const uint32_t dmaBase = cores / teams, dmaExtra = cores % teams;
             uint32_t task = MegaMoeImpl::GetGmmFirstOwnedTile(lane, cores, startBlock);
             while (task < tasks) {
-                const uint32_t slot = task / columns;
-                const uint32_t firstCol = task % columns;
+                const uint32_t slot = colMajorSwizzle ? (task % count) : (task / columns);
+                const uint32_t firstCol = colMajorSwizzle ? (task / count) : (task % columns);
                 const uint32_t row = ((pivot + TileOffset(begin + slot)) % tiles) * tileM;
                 const uint32_t extent = rows - row < tileM ? rows - row : tileM;
                 const uint32_t dmaOwners = dmaBase + (slot < dmaExtra);
                 visit(row, extent, firstCol, extent < dmaOwners ? extent : dmaOwners);
-                do {
+                if (colMajorSwizzle) {
                     task += cores;
-                } while (task < (slot + 1U) * columns);
+                } else {
+                    do {
+                        task += cores;
+                    } while (task < (slot + 1U) * columns);
+                }
             }
             startBlock = MegaMoeImpl::GetGmmNextStartBlock(startBlock, tasks, cores);
             begin += count;
@@ -233,6 +238,7 @@ struct StagedBackwardWavePlan {
     MEGAMOE_BWD_WAVE_HD inline void ForEachDhpRowWithNext(uint32_t lane, uint32_t columns, uint32_t startBlock,
                                                           Visit visit) const
     {
+        const bool colMajorSwizzle = columns <= 7U && columns <= cores;
         for (uint32_t begin = 0; begin < tiles;) {
             const uint32_t count = SliceTiles(begin);
             const uint32_t teams = count < cores ? count : cores;
@@ -241,28 +247,32 @@ struct StagedBackwardWavePlan {
             const uint32_t nextStartBlock = MegaMoeImpl::GetGmmNextStartBlock(startBlock, tasks, cores);
             uint32_t task = MegaMoeImpl::GetGmmFirstOwnedTile(lane, cores, startBlock);
             while (task < tasks) {
-                const uint32_t slot = task / columns;
-                const uint32_t firstCol = task % columns;
+                const uint32_t slot = colMajorSwizzle ? (task % count) : (task / columns);
+                const uint32_t firstCol = colMajorSwizzle ? (task / count) : (task % columns);
                 const uint32_t row = ((pivot + TileOffset(begin + slot)) % tiles) * tileM;
                 const uint32_t extent = rows - row < tileM ? rows - row : tileM;
                 const uint32_t dmaOwners = dmaBase + (slot < dmaExtra);
                 uint32_t nextTask = task;
-                do {
+                if (colMajorSwizzle) {
                     nextTask += cores;
-                } while (nextTask < (slot + 1U) * columns);
+                } else {
+                    do {
+                        nextTask += cores;
+                    } while (nextTask < (slot + 1U) * columns);
+                }
                 bool hasNext = false;
                 uint32_t nextRow = 0U, nextCol = 0U;
                 if (nextTask < tasks) {
-                    const uint32_t nSlot = nextTask / columns;
-                    nextCol = nextTask % columns;
+                    const uint32_t nSlot = colMajorSwizzle ? (nextTask % count) : (nextTask / columns);
+                    nextCol = colMajorSwizzle ? (nextTask / count) : (nextTask % columns);
                     nextRow = ((pivot + TileOffset(begin + nSlot)) % tiles) * tileM;
                     hasNext = true;
                 } else if (begin + count < tiles) {
                     const uint32_t nCount = SliceTiles(begin + count);
                     const uint32_t nTask = MegaMoeImpl::GetGmmFirstOwnedTile(lane, cores, nextStartBlock);
                     if (nTask < nCount * columns) {
-                        const uint32_t nSlot = nTask / columns;
-                        nextCol = nTask % columns;
+                        const uint32_t nSlot = colMajorSwizzle ? (nTask % nCount) : (nTask / columns);
+                        nextCol = colMajorSwizzle ? (nTask / nCount) : (nTask % columns);
                         nextRow = ((pivot + TileOffset(begin + count + nSlot)) % tiles) * tileM;
                         hasNext = true;
                     }

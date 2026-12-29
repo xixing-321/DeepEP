@@ -228,6 +228,56 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
             return uint32_t(I32(a.maps, uint64_t(base + index) * a.mapStride));
         });
     };
+#ifdef DEEPEP_MEGAMOE_UDMA
+    // On intra-node EP<=8 (e.g. EP=4 or EP=8 with 32 AIV1 workers), the default
+    // parts = workers / world mapping leaves 8/32 (EP=4) or 4/32 (EP=8) QPs
+    // assigned exclusively to local rank (0 remote UDMA work). Distribute all
+    // 32 QPs across the (world - 1) remote peers (+33% QPs on EP=4, +14% on EP=8)
+    // and split local rows across all 32 workers, keeping a single remote peer
+    // per worker so wideDy 128-row single-GET coalescing and async X prefetch stay intact.
+    if (HasSavedGateUp(a.saveMode) && !a.dispatchQpPlan &&
+        MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
+        (a.udmaStages & (Dy ? MegaMoeTransport::BackwardDispatch : MegaMoeTransport::BackwardRedispatch)) &&
+        MegaMoeTransport::IsSmallLocalW8A8Group(a.world, a.ranksPerNode) &&
+        a.world < workers && worker < workers) {
+        const uint32_t remoteCount = a.world - 1U;
+        uint32_t r = 0U, teamBegin = 0U, teamEnd = workers;
+        for (uint32_t cand = 0U; cand < remoteCount; ++cand) {
+            const uint32_t tb = cand * workers / remoteCount;
+            const uint32_t te = (cand + 1U) * workers / remoteCount;
+            if (worker >= tb && worker < te) {
+                r = cand;
+                teamBegin = tb;
+                teamEnd = te;
+                break;
+            }
+        }
+        const uint32_t remotePeer = r < a.rank ? r : r + 1U;
+        const uint32_t member = worker - teamBegin;
+        const uint32_t teamSize = teamEnd - teamBegin;
+        const auto emit = [&](uint32_t src, uint32_t m, uint32_t p) __aicore__ {
+            const auto sp = span(src);
+            const uint32_t len = sp.end - sp.begin;
+            if (!len) return;
+            uint32_t first, last;
+            if constexpr (Dy) {
+                const auto band = MegaMoeImpl::GetBalancedTokenRange(len, m, p);
+                first = sp.begin + band.start;
+                last = first + band.count;
+            } else {
+                const uint32_t share = (len + p - 1U) / p;
+                first = sp.begin + m * share;
+                last = first + share < sp.end ? first + share : sp.end;
+            }
+            if (first < last) visit(src, first, last);
+        };
+        // Emit remotePeer first so ReplaySourceRows<true> posts async UDMA GET
+        // and overlaps the 1/32 local copy (skipped on continuation at line 807).
+        emit(remotePeer, member, teamSize);
+        emit(a.rank, worker, workers);
+        return;
+    }
+#endif
     for (uint32_t task = worker; task < a.world * parts; task += workers) {
         const uint32_t home = task / parts, member = task % parts;
         const auto primary = span(home);
@@ -391,6 +441,32 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                 ForEachExpertPeerRange<true>(e, firstTask, workers,
                     [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
                     const uint32_t firstTile = first / plan.tileM, lastTile = (last - 1U) / plan.tileM;
+#ifdef DEEPEP_MEGAMOE_UDMA
+                    // When a remote MXFP8 peer band crosses a 256-row tile boundary
+                    // but fits in one 128-row wideDy GET window, fetch the entire
+                    // contiguous band in one UDMA GET + one qp_quiet and publish
+                    // all covered tile counters afterwards.
+                    if (firstTile != lastTile && source != a.rank && !a.dispatchBf16 &&
+                        (last - first) <= 128U && !a.dispatchQpPlan &&
+                        MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
+                        (a.udmaStages & MegaMoeTransport::BackwardDispatch)) {
+                        if (timer_) timer_->SetWave(plan.WaveId(firstTile * plan.tileM));
+                        {
+                            MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, first,
+                                                                last - first);
+                            DispatchDy(e, first, last - first, ping, true);
+                        }
+                        for (uint32_t tile = firstTile; tile <= lastTile; ++tile) {
+                            const uint32_t row = tile * plan.tileM;
+                            const uint32_t from = row > first ? row : first;
+                            const uint32_t to = last - row < plan.tileM ? last : row + plan.tileM;
+                            AscendC::AtomicAdd(
+                                reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, tile)),
+                                static_cast<int32_t>(to - from));
+                        }
+                        return;
+                    }
+#endif
                     // A single-tile span skips the plan walk but shares the same inlined dY transfer.
                     const bool single = firstTile == lastTile;
                     const uint32_t visits = single ? 1U : plan.tiles;
@@ -489,60 +565,80 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
     const uint64_t sb = a.s1b + uint64_t(e) * a.hidden * (k / 32);
     const auto params = MakeParams(Addr(qa), Addr(qb), Addr(sa), Addr(sb),
                                    Addr(a.packedY + uint64_t(start) * a.hidden * 2), m, a.hidden, k);
-    Scheduler scheduler(params.problemShape, Catlass::MatrixCoord{256U, 256U});
-    const uint32_t totalJobs = scheduler.GetCoreLoops();
-    uint32_t pendTiles[8];
-    uint32_t pendCnt = 0;
-    const uint32_t dxBatch = Total() > 8192U ? 8U : 4U;
+    const uint32_t mTiles = (m + 255U) / 256U;
+    const uint32_t columns = (a.hidden + 255U) / 256U;
+    const uint32_t totalJobs = mTiles * columns;
     const bool rowFirst = e == hotExpert_;
     const uint32_t workers = GetBlockNum();
-    const uint32_t mTiles = m / 256U;
-    // On a complete, single-batch grid, enumerate M first so a Cube
-    // stays on one row. Each column sweep advances N by workers / mTiles.
-    // Preserve the hot expert's dY retirement and all partial grids.
-    const bool grouped = !rowFirst && mTiles && ((m | a.hidden) & 255U) == 0U &&
-                         totalJobs >= 2U * workers && totalJobs <= dxBatch * workers &&
-                         workers % mTiles == 0U && totalJobs % workers == 0U;
     const uint32_t firstDxJob = DxStart(e);
-    const uint32_t stripeM = grouped ? firstDxJob % mTiles : 0U;
-    uint32_t stripeN = grouped ? firstDxJob / mTiles : 0U;
-    const uint32_t stepN = grouped ? workers / mTiles : 0U;
-    const auto flushDx = [&]() __aicore__ {
-        if (!pendCnt) return;
-        SetFlag<HardEvent::FIX_S>(7);
-        WaitFlag<HardEvent::FIX_S>(7);
-        // All columns of this Cube's row are visible after the same FIX
-        // fence. Preserve the consumer's count in units of N tiles.
-        const uint32_t count = grouped ? pendCnt : 1U;
-        for (uint32_t i = 0; i < pendCnt; i += count) {
-            auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, pendTiles[i]));
-            AscendC::AtomicAdd(counters + 1, static_cast<int32_t>(count));
-        }
-        pendCnt = 0;
-    };
-    // Combine requires all N tiles of the oldest M group. Avoid waiting for
-    // the last column sweep of a tall expert before sending its first group.
+    constexpr uint32_t kDxBandM = 4U;
+    // Combine requires all N tiles of an M group. 2D serpentine M-band swizzle
+    // (4M x 8N on 32 AICs) bounds iter-0 cold dzq reads, creates 8x A and 4x B
+    // L2 sharing, and releases SendDxRows groups ~100 us earlier.
     bool pendingDy = rowFirst;
-    const uint32_t columns = (a.hidden + 255U) / 256U;
+    auto prefetchNextExpertDw2 = [&]() __aicore__ {
+        // Cross-expert prefetch before final FIX_S wait overlaps next expert's
+        // tile-0 GM->L1 load with this expert's last dX FIX drain.
+        if (e != hotExpert_ && !a.transposeWeightGrad) {
+            for (uint32_t ne = e + 1U; ne < a.experts; ++ne) {
+                const uint32_t nm = Rows(ne);
+                if (!nm) continue;
+                if (ne != hotExpert_ && ne >= dw2Donor_) {
+                    auto* dwReady = reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, ne, 0));
+                    bool ready = ReadGmByPassDCache(dwReady) >= static_cast<int32_t>(workers);
+                    if (ready && WaitDzAtCube(ne)) {
+                        auto* dzReady = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, ne, 0));
+                        ready = ReadGmByPassDCache(dzReady) >= static_cast<int32_t>(VCores());
+                    }
+                    if (ready) {
+                        const uint32_t nk = (nm + 63U) / 64U * 64U;
+                        const uint32_t njobs = ((a.hidden + 255U) / 256U) * ((a.ffn + 255U) / 256U);
+                        const uint32_t ndw2Start =
+                            dwTailSpan_ ? WeightTailStart(ne, false) : RotatedStart(ActiveExpertsBefore(ne) * njobs);
+                        const uint32_t startJob = (ne == dw2Donor_ && dw2Job_ != ndw2Start) ? dw2Job_ : ndw2Start;
+                        if (startJob < njobs) {
+                            cubeGemm->PrefetchNext(MakeDw2Params(ne, nk), startJob, 0xffffffffU, 0U, true, false, true);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    };
+    bool hasPendingFix = false;
+    uint32_t pendingFixTile = 0U;
+    uint32_t fixSlot = 0U;
+    auto retirePendingFix = [&]() __aicore__ {
+        if (!hasPendingFix) return;
+        WaitFlag<HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+        auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, pendingFixTile));
+        AscendC::AtomicAdd(counters + 1, int32_t(1));
+        hasPendingFix = false;
+    };
     for (uint32_t job = firstDxJob; job < totalJobs; job += workers) {
         const uint32_t nextJob = job + workers;
-        const uint32_t tileM = grouped ? stripeM : (rowFirst ? job / columns : 0xffffffffU);
-        const uint32_t tileN = grouped ? stripeN : (rowFirst ? job % columns : 0U);
+        uint32_t tileM = 0U, tileN = 0U;
+        DxTileCoord<kDxBandM>(rowFirst, mTiles, columns, job, tileM, tileN);
         // Retire all readers before the first write touching the shifted dY.
         if (pendingDy && tileM >= freeDxTiles_) {
+            retirePendingFix();
             WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
             pendingDy = false;
         }
         cubeGemm->Run(params, job, tileM, tileN, 0xffffffffU, false, false, true);
         if (nextJob < totalJobs) {
-            stripeN += stepN;
-            cubeGemm->PrefetchNext(params, nextJob, grouped ? stripeM : (rowFirst ? nextJob / columns : 0xffffffffU),
-                                   grouped ? stripeN : (rowFirst ? nextJob % columns : 0U), false, true, true);
+            uint32_t nextM = 0U, nextN = 0U;
+            DxTileCoord<kDxBandM>(rowFirst, mTiles, columns, nextJob, nextM, nextN);
+            cubeGemm->PrefetchNext(params, nextJob, nextM, nextN, false, true, true);
         }
-        pendTiles[pendCnt++] = grouped || rowFirst ? tileM : scheduler.GetBlockCoord(job).m();
-        if (pendCnt >= dxBatch) flushDx();
+        retirePendingFix();
+        fixSlot ^= 1U;
+        SetFlag<HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+        pendingFixTile = tileM;
+        hasPendingFix = true;
     }
-    flushDx();
+    prefetchNextExpertDw2();
+    retirePendingFix();
     if (pendingDy) WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
 }
 
@@ -682,6 +778,7 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t e, uint32_t row, uint32
 __aicore__ inline void FusedTrain::ComputeDBTiles()
 {
     const uint32_t workers = GetBlockNum();
+    const uint32_t sharedOff = SharedEndOffset();
     dw2Job_ = dwTailSpan_ ? WeightTailStart(0U, false) : GetBlockIdx();
     uint32_t precedingTiles = 0;
     // Keep at most one outstanding dHp publication per AIC. FIX_S 6
@@ -711,7 +808,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
         if (HasSavedGateUp(a.saveMode)) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
-            const uint32_t start = uint64_t(precedingTiles) * cols % workers;
+            const uint32_t start = (sharedOff + uint64_t(precedingTiles) * cols) % workers;
             plan.ForEachDhpRowWithNext(
                 GetBlockIdx(), cols, start,
                 [&](uint32_t row, uint32_t rows, uint32_t firstCol, uint32_t, bool hasNext, uint32_t nextRow,
@@ -737,6 +834,62 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                                     FlagAddress(DISPATCH_ROW_READY, e, nextRow / WavePlan::tileM))) >=
                                 static_cast<int32_t>(nextRows);
                             cubeGemm->PrefetchNext(params, 0, nextRow / plan.tileM, nextCol, false, true, nextReady);
+                        } else {
+                            // Cross-expert prefetch of next nonempty expert's immutable W2B tile,
+                            // or E_last dHp -> first unconsumed dW2 expert cross-stage prefetch.
+                            bool prefetchedNextDhp = false;
+                            for (uint32_t ne = e + 1U; ne < a.experts; ++ne) {
+                                const uint32_t nm = Rows(ne);
+                                if (!nm) continue;
+                                const uint32_t nextStart =
+                                    (sharedOff + uint64_t(precedingTiles + plan.tiles) * cols) % workers;
+                                const uint32_t nextTask =
+                                    MegaMoeImpl::GetGmmFirstOwnedTile(GetBlockIdx(), workers, nextStart);
+                                const uint32_t nextCount =
+                                    WavePlan(nm, a.ffn, workers, 0, precedingTiles + plan.tiles).SliceTiles(0);
+                                if (nextTask >= nextCount * cols) {
+                                    prefetchedNextDhp = true;
+                                    break;
+                                }
+                                const uint32_t nextFirstCol =
+                                    (cols <= 7U && cols <= workers) ? (nextTask / nextCount) : (nextTask % cols);
+                                const auto nextParams = MakeReceivedParams(
+                                    Addr(DqData(ne)), Addr(a.w2b + uint64_t(ne) * a.ffn * a.hidden),
+                                    Addr(DqScale(ne)), Addr(a.s2b + uint64_t(ne) * a.ffn * (a.hidden / 32)),
+                                    Addr(a.db + uint64_t(Begin(ne)) * a.ffn * 2), nm, a.ffn, a.hidden, a.dyRowBytes);
+                                cubeGemm->PrefetchNext(nextParams, 0, 0, nextFirstCol, false, true, false);
+                                prefetchedNextDhp = true;
+                                break;
+                            }
+                            if (!prefetchedNextDhp && !a.transposeWeightGrad) {
+                                const uint32_t njobs = ((a.hidden + 255U) / 256U) * ((a.ffn + 255U) / 256U);
+                                for (uint32_t e0 = dw2Donor_; e0 < a.experts; ++e0) {
+                                    const uint32_t nm = Rows(e0);
+                                    if (!nm) continue;
+                                    if (e0 == dw2Donor_ && dw2Job_ >= njobs) continue;
+                                    if (e0 != hotExpert_ && e0 + 1U < a.experts) {
+                                        auto* dwReady = reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, e0, 0));
+                                        bool ready = ReadGmByPassDCache(dwReady) >= static_cast<int32_t>(workers);
+                                        if (ready && WaitDzAtCube(e0)) {
+                                            auto* dzReady = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, e0, 0));
+                                            ready = ReadGmByPassDCache(dzReady) >= static_cast<int32_t>(VCores());
+                                        }
+                                        if (ready) {
+                                            const uint32_t nk = (nm + 63U) / 64U * 64U;
+                                            const uint32_t ndw2Start =
+                                                dwTailSpan_ ? WeightTailStart(e0, false)
+                                                            : RotatedStart(ActiveExpertsBefore(e0) * njobs);
+                                            const uint32_t startJob =
+                                                (e0 == dw2Donor_ && dw2Job_ != ndw2Start) ? dw2Job_ : ndw2Start;
+                                            if (startJob < njobs) {
+                                                cubeGemm->PrefetchNext(MakeDw2Params(e0, nk), startJob, 0xffffffffU, 0U,
+                                                                       true, false, true);
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
                         }
                         ++sequence;
                         retireDhp();
@@ -806,6 +959,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                                                         bool replayPerExpert)
 {
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
+    const uint32_t sharedOff = SharedEndOffset();
     uint32_t precedingTiles = 0;
     // Replay owns the H-axis X rows until dW1. Quantize a short prefix
     // immediately for early dW1 tiles, then prioritize dZ and dY for dX/dW2.
@@ -899,7 +1053,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         if (HasSavedGateUp(a.saveMode) && m) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
-            plan.ForEachDhpRow(worker, cols, uint64_t(precedingTiles) * cols % workers,
+            plan.ForEachDhpRow(worker, cols, (sharedOff + uint64_t(precedingTiles) * cols) % workers,
                                [&](uint32_t row, uint32_t extent, uint32_t firstCol, uint32_t) __aicore__ {
                                    if (timer_) timer_->SetWave(plan.WaveId(row));
                                    for (uint32_t n = firstCol; n < cols; n += workers) {
@@ -1015,11 +1169,34 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
     PublishFlag(D_WGRAD_READY, e, worker, 1);
 }
 
+// Reserve the trailing ~25% of dW1 rows for dynamic atomic claiming so the
+// static body keeps zero-atomic L2 coherence while faster cores drain tail
+// imbalance and cross-die frequency skew without idle gaps.
+__aicore__ inline uint32_t Dw1DynamicStart(uint32_t experts, uint32_t totalRows,
+                                           const uint32_t* offsets, bool hasOffsets,
+                                           uint32_t dw1Tiles, uint32_t lanes)
+{
+    (void)dw1Tiles;
+    (void)lanes;
+    if (!hasOffsets || experts <= 1U || !totalRows) return experts;
+    uint32_t poolRows = 0U;
+    uint32_t start = experts;
+    for (uint32_t e = experts; e > 0U; --e) {
+        const uint32_t rows = offsets[e] - offsets[e - 1U];
+        poolRows += rows;
+        start = e - 1U;
+        if (poolRows * 4U >= totalRows && experts - start >= 2U) break;
+    }
+    return start == 0U && experts > 1U ? 1U : start;
+}
+
 // Cursor state is private to each Cube. Ready flags are immutable until the
 // invocation drains; remember validated producers rather than rescanning them.
 __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
 {
-    while (dw1Expert_ < a.experts) {
+    const uint32_t dynStart =
+        Dw1DynamicStart(a.experts, Total(), cachedOffsets_, hasCachedOffsets_, Dw1Tiles(), GetBlockNum());
+    while (dw1Expert_ < dynStart) {
         const uint32_t rows = Rows(dw1Expert_);
         if (rows) {
             Scheduler scheduler(Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64},
@@ -1167,6 +1344,23 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                                         jobs + tail, jobs - tail);
                 }
             }
+            if (!finishDw2) {
+                const uint32_t firstDxJob = DxStart(e);
+                const uint32_t dxRows = (rows + 255U) / 256U;
+                const uint32_t dxCols = (a.hidden + 255U) / 256U;
+                if (firstDxJob < dxRows * dxCols) {
+                    uint32_t fm = 0U, fn = 0U;
+                    DxTileCoord<4U>(e == hotExpert_, dxRows, dxCols, firstDxJob, fm, fn);
+                    const uint32_t dxStartRow = Begin(e), kDx = 2U * a.ffn;
+                    const auto dxParams = MakeParams(
+                        Addr(a.dzq + uint64_t(dxStartRow) * kDx),
+                        Addr(a.w1b + uint64_t(e) * a.hidden * kDx),
+                        Addr(a.sz + uint64_t(dxStartRow) * (kDx / 32U)),
+                        Addr(a.s1b + uint64_t(e) * a.hidden * (kDx / 32U)),
+                        Addr(a.packedY + uint64_t(dxStartRow) * a.hidden * 2U), rows, a.hidden, kDx);
+                    cubeGemm->PrefetchNext(dxParams, firstDxJob, fm, fn, false, true, dzChecked);
+                }
+            }
         }
         if (!finishDw2) ComputeOutputExpert(e, dzChecked);
     }
@@ -1205,22 +1399,57 @@ __aicore__ inline bool FusedTrain::PaceDxReads(uint32_t routed) const
 __aicore__ inline void FusedTrain::ComputeWgrad()
 {
     bool estimateEnd = CanPaceDxReads();
-    // dX has already waited for every producer's dZ. Drain the remaining
-    // disjoint output tiles in expert order, waiting once for X and once for FIX.
+    const uint32_t dynStart =
+        Dw1DynamicStart(a.experts, Total(), cachedOffsets_, hasCachedOffsets_, Dw1Tiles(), GetBlockNum());
+    uint32_t lastActiveExpert = a.experts;
+    for (uint32_t e = a.experts; e > 0U; --e) {
+        if (Rows(e - 1U)) {
+            lastActiveExpert = e - 1U;
+            break;
+        }
+    }
+    const bool canSplitFinalDw1 = a.fp32WeightGrad && ((2U * a.ffn | a.hidden) & 255U) == 0U;
+    uint32_t poolJobs = 0U;
+    for (uint32_t e = dynStart; e < a.experts; ++e) {
+        const uint32_t rows = Rows(e);
+        if (!rows) continue;
+        Scheduler s(Catlass::GemmCoord{2U * a.ffn, a.hidden, (rows + 63U) / 64U * 64U},
+                    Catlass::MatrixCoord{256U, 256U});
+        poolJobs += s.GetCoreLoops();
+    }
+    const bool splitUnbalancedTail =
+        ((ActiveExpertsBefore(a.experts) * Dw1Tiles()) % GetBlockNum()) != 0U &&
+        (poolJobs % GetBlockNum()) != 0U;
+    // dX has already waited for every producer's dZ. Drain the static prefix
+    // with zero atomics, then claim the trailing experts dynamically across
+    // AICs so faster cores absorb remainder rounds and cross-die skew.
     for (; dw1Expert_ < a.experts; ++dw1Expert_, dw1Job_ = Dw1Start(dw1Expert_)) {
         const uint32_t rows = Rows(dw1Expert_);
         if (!rows) continue;
         const uint32_t k = (rows + 63U) / 64U * 64U;
         Scheduler scheduler(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
-        if (dw1Job_ >= scheduler.GetCoreLoops()) continue;
+        const uint32_t jobs = scheduler.GetCoreLoops();
+        const bool dynamicExpert = dw1Expert_ >= dynStart;
+        const uint32_t splitTail = (dynamicExpert && dw1Expert_ == lastActiveExpert && canSplitFinalDw1 &&
+                                    k <= 4096U && splitUnbalancedTail)
+                                       ? (jobs < GetBlockNum() / 2U ? jobs : GetBlockNum() / 2U)
+                                       : 0U;
+        const uint32_t firstSplit = splitTail ? jobs - splitTail : 0xffffffffU;
+        const uint32_t totalJobs = jobs + splitTail;
+        auto* cursor = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, dw1Expert_, 1));
+        if (dynamicExpert) {
+            if (ReadGmByPassDCache(cursor) >= static_cast<int32_t>(totalJobs)) continue;
+        } else if (dw1Job_ >= jobs) {
+            continue;
+        }
         WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
         const auto params = MakeDw1Params(dw1Expert_, k);
         if (estimateEnd) {
             // Count only unissued tiles on this core. For later experts omit
             // tail rounds and K padding to keep the overlap estimate conservative.
-            const uint32_t jobs = scheduler.GetCoreLoops();
             const uint32_t lanes = GetBlockNum();
-            const uint32_t left = 1U + (jobs - 1U - dw1Job_) / lanes;
+            const uint32_t done = dynamicExpert ? static_cast<uint32_t>(ReadGmByPassDCache(cursor)) : dw1Job_;
+            const uint32_t left = done < jobs ? 1U + (jobs - 1U - done) / lanes : 0U;
             const uint64_t remainingK = uint64_t(left) * k +
                 uint64_t(jobs / lanes) * (Total() - Begin(dw1Expert_ + 1U));
             constexpr uint64_t kPeakFlopsPerNs = 27000U;  // MXFP8 per AIC
@@ -1230,12 +1459,31 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
             estimateEnd = false;
         }
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
-        cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
-        dw1Job_ = scheduler.GetCoreLoops();
+        if (dynamicExpert) {
+            cubeGemm->RunWeightDynamic(params, cursor, a.transposeWeightGrad, a.fp32WeightGrad, firstSplit);
+        } else {
+            cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
+            if (!a.transposeWeightGrad) {
+                for (uint32_t ne = dw1Expert_ + 1U; ne < a.experts; ++ne) {
+                    const uint32_t nm = Rows(ne);
+                    if (!nm) continue;
+                    if (ne < dynStart &&
+                        ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, ne, 0))) >=
+                            static_cast<int32_t>(GetBlockNum())) {
+                        const uint32_t nk = (nm + 63U) / 64U * 64U;
+                        const uint32_t nstart = Dw1Start(ne);
+                        if (nstart < Dw1Tiles()) {
+                            cubeGemm->PrefetchNext(MakeDw1Params(ne, nk), nstart, 0xffffffffU, 0U, true, false, true);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        dw1Job_ = jobs;
     }
     SetFlag<HardEvent::FIX_S>(7);
     WaitFlag<HardEvent::FIX_S>(7);
-    PublishFlag(DW_DONE, 0, GetBlockIdx(), 1);
 }
 
 __aicore__ inline void FusedTrain::ComputeSharedDhp()
@@ -1258,6 +1506,7 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
     const uint32_t groups = (s.m + 255) / 256;
     const uint32_t total = groups * cols;
     const bool streamDy = s.useRoutedQuantizedDy && !s.waitSharedFeatures;
+    const bool stridedDy = UseStridedSharedDy();
     uint32_t readyGroup = UINT32_MAX;
     for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
         const uint32_t row = job / cols;
@@ -1265,7 +1514,8 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
         if (streamDy && row != readyGroup) {
             const uint32_t first = row * VCores() / groups;
             const uint32_t last = ((row + 1U) * VCores() - 1U) / groups;
-            MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(row), last - first + 1U);
+            const uint32_t target = stridedDy ? VCores() : (last - first + 1U);
+            MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(row), target);
             readyGroup = row;
         }
         MegaMoeTrainTimerPassiveScope actual(timer_, MegaMoeTrainTimer::AIC_BW_DHP, 0, row * 256,
@@ -1316,7 +1566,9 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs(bool senderQuant)
     if (s.mxDy.data) {
         // Token-axis scales can span producers. Feature-axis dX can already consume ready rows.
         MegaMoeImpl::WaitUntilGmFlagAtLeast(dz + (groups - 1) * MegaMoeImpl::INT_CACHELINE, workers);
-        TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers, s.m, 0, 0);
+        const bool l2Shared = size * 6ULL <= 38ULL * 1024ULL * 1024ULL;
+        TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers, s.m, 0,
+                       0, 0, l2Shared);
         // Release dW2 before converting dZ. Idle lanes also publish both stages.
         PublishFlag(SHARED_VECTOR, 0, worker, 1);
         // With no helper, release X alongside dZ after dW2 has its inputs.
@@ -1325,7 +1577,8 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs(bool senderQuant)
         const uint32_t pad = (s.m + 63) / 64 * 64;
         for (uint32_t i = 0; i < 2; ++i) {
             auto dst = MegaMoeSharedBF16::Offset(s.mxDzToken, uint64_t(i) * s.f * pad);
-            TokenQuantRows(s.dz + uint64_t(i) * size * 2, dst.data, dst.scale, s.f, worker, workers, s.m, 0, 0);
+            TokenQuantRows(s.dz + uint64_t(i) * size * 2, dst.data, dst.scale, s.f, worker, workers, s.m, 0, 0, 0,
+                           l2Shared);
         }
     }
     PublishFlag(SHARED_VECTOR, 0, worker, s.mxDy.data ? MegaMoeSharedBF16::kTokenDzReady : 1U);
@@ -1366,10 +1619,9 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
             MegaMoeTrainTimerPassiveScope group(timer_, MegaMoeTrainTimer::AIC_BW_DX, 0, row * 256, rows, col,
                                                 256, 256, 0, 0, 0x4110);
             // [2,M,F] and [2,H,F] are separate planes, not rows of width 2F.
-            for (uint32_t plane = 0; plane < 2U; ++plane) {
-                sharedGemm->Run(plane ? p1 : p0, job, row, col, 0xffffffffU, false, false, true,
-                                plane ? MxKSegment::Last : MxKSegment::First);
-            }
+            sharedGemm->Run(p0, job, row, col, 0xffffffffU, false, false, true, MxKSegment::First);
+            sharedGemm->PrefetchNext(p1, job, row, col, false, true, true);
+            sharedGemm->Run(p1, job, row, col, 0xffffffffU, false, false, true, MxKSegment::Last);
             const uint32_t next = job + workers;
             if (next < totalDxTiles) {
                 const uint32_t nextRow = next / columns;
@@ -1389,7 +1641,50 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
     // Weight gradients still reduce the complete token axis.
     if (s.mxDy.data) {
         auto* vectorReady = reinterpret_cast<__gm__ int32_t*>(FlagAddress(SHARED_VECTOR, 0, 0));
-        MegaMoeSharedBF16::BackwardGradientsWithGemm<true>(s, *sharedGemm, nullptr, vectorReady);
+        const uint32_t pad = (s.m + 63U) / 64U * 64U;
+        const uint64_t dwBytes = s.fp32WeightGrad ? sizeof(float) : sizeof(bfloat16_t);
+        const uint32_t dw2Tiles = ((s.h + 255U) / 256U) * ((s.f + 255U) / 256U);
+        // Rotate Shared dW2 past Shared dHp + Shared dX remainder so cores 0..15
+        // are not stacked across Shared dHp, Shared dW2, and E0 dHp.
+        const uint32_t shBase = ((((s.m + 255U) / 256U) * ((s.f + 255U) / 256U)) +
+                                 (((s.m + 255U) / 256U) * ((s.h + 255U) / 256U))) % workers;
+        const uint32_t firstDw2 = (core + workers - shBase) % workers;
+        const auto dw2Params = MakeParams(
+            Addr(s.mxDyToken.data), Addr(s.mxActivationToken.data),
+            Addr(s.mxDyToken.scale), Addr(s.mxActivationToken.scale),
+            Addr(s.dw2), s.h, s.f, pad);
+        sharedGemm->RunWeight(dw2Params, s.transposeWeightGrad, s.fp32WeightGrad, firstDw2, dw2Tiles);
+        const bool jointDw1 = s.transposeWeightGrad || (s.f % 256U == 0U);
+        const uint32_t dw1Base = (shBase + dw2Tiles) % workers;
+        const uint32_t firstDw1 = (core + workers - dw1Base) % workers;
+        const uint32_t dw1Tiles = ((2U * s.f + 255U) / 256U) * ((s.h + 255U) / 256U);
+        uint32_t tail = 0U;
+        uint32_t factor = 2U;
+        if (jointDw1 && s.fp32WeightGrad && ((s.h | s.f) & 255U) == 0U) {
+            factor = SharedDw1SplitFactor(dw1Base, dw1Tiles, workers);
+            tail = factor > 1U ? ((dw1Base + dw1Tiles) % workers) : 0U;
+        }
+        const auto dw1Params = MakeParams(
+            Addr(s.mxDzToken.data), Addr(s.mxXToken.data),
+            Addr(s.mxDzToken.scale), Addr(s.mxXToken.scale),
+            Addr(s.dw1), 2U * s.f, s.h, pad);
+        if (jointDw1 && !s.transposeWeightGrad && firstDw1 < (tail ? (dw1Tiles - tail) : dw1Tiles)) {
+            sharedGemm->PrefetchNext(dw1Params, firstDw1, 0xffffffffU, 0U, true, false, false);
+        }
+        const uint32_t slot = MegaMoeSharedBF16::TokenDzSlot();
+        const uint32_t target = slot ? workers : MegaMoeSharedBF16::kTokenDzReady;
+        MegaMoeImpl::WaitUntilGmFlagAtLeast(vectorReady + slot * MegaMoeImpl::INT_CACHELINE, int32_t(target));
+        if (jointDw1) {
+            sharedGemm->RunWeight(dw1Params, s.transposeWeightGrad, s.fp32WeightGrad, firstDw1,
+                                  dw1Tiles + tail * (factor - 1U), tail ? (dw1Tiles - tail) : 0xffffffffU, factor);
+        } else {
+            for (uint32_t i = 0; i < 2; ++i) {
+                uint64_t wf = uint64_t(i) * s.h * s.f;
+                MegaMoeSharedBF16::MXMatmul(*sharedGemm, MegaMoeSharedBF16::Offset(s.mxDzToken, uint64_t(i) * s.f * pad),
+                                            s.mxXToken, s.dw1 + wf * dwBytes, s.f, s.h, pad, false, false, true,
+                                            s.fp32WeightGrad);
+            }
+        }
     } else {
         MegaMoeSharedBF16::BackwardGradients<true>(s, *cubeResource_, nullptr);
     }
@@ -1491,8 +1786,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const uint32_t workers = GetBlockNum();
         const uint32_t stride = workers * batch;
         const bool fitsDpBatch = a.ffn % 256U == 0U && a.ffn <= (65536U - 4096U) / (batch * sizeof(float));
-        // At larger EP the dX lane can carry more remote traffic during this interval.
-        const bool canShareDp = a.world == 32U && splitDxAndDp && replayByExpert && a.hidden <= 4096U &&
+        // At multi-node EP the dX lane can share tail dP batches during drain.
+        const bool canShareDp = (a.world == 32U || (a.world >= 16U && a.tokens <= 4096U)) &&
+                                splitDxAndDp && replayByExpert && a.hidden <= 4096U &&
                                 !a.dispatchBf16 && fitsDpBatch;
         const uint32_t total = canShareDp ? Total() : 0U;
         const bool shareDp = canShareDp && total >= 10U * stride;
@@ -1543,8 +1839,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             CombinePipelined();
         }
         RankFence(2);
-        WaitWorkers(DW_DONE, 0, GetBlockNum());
-        VectorPublish();
+        PipeBarrier<PIPE_ALL>();
     } else {
         if (a.shared.waitSharedFeatures)
             MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(0), VCores());
@@ -1585,7 +1880,22 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 const uint32_t groups = (s.m + 255) / 256;
                 const uint32_t total = groups * cols;
                 const bool streamDy = s.useRoutedQuantizedDy && !s.waitSharedFeatures;
+                const bool stridedDy = UseStridedSharedDy();
                 uint32_t readyGroup = UINT32_MAX;
+                bool hasPending = false;
+                uint32_t pendingRow = 0U;
+                uint32_t fixSlot = 0U;
+                auto retirePending = [&]() __aicore__ {
+                    if (!hasPending) return;
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+                    AscendC::AtomicAdd(ready + pendingRow * MegaMoeImpl::INT_CACHELINE, 1);
+                    hasPending = false;
+                };
+                if (GetBlockIdx() < total) {
+                    // W2T is immutable; prefetch B for tile 0 while AIV quantizes dY.
+                    cubeGemm->PrefetchNext(params, GetBlockIdx(), GetBlockIdx() / cols, GetBlockIdx() % cols, false,
+                                           true, !streamDy);
+                }
                 for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
                     const uint32_t row = job / cols;
                     const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
@@ -1593,7 +1903,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     if (streamDy && row != readyGroup) {
                         const uint32_t first = row * VCores() / groups;
                         const uint32_t last = ((row + 1U) * VCores() - 1U) / groups;
-                        MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(row), last - first + 1U);
+                        const int32_t target =
+                            static_cast<int32_t>(stridedDy ? VCores() : (last - first + 1U));
+                        if (ReadGmByPassDCache(SharedDyReady(row)) < target) {
+                            retirePending();
+                            MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(row), target);
+                        }
                         readyGroup = row;
                     }
                     MegaMoeTrainTimerPassiveScope actual(timer_, MegaMoeTrainTimer::AIC_BW_DHP, 0, row * 256,
@@ -1604,12 +1919,14 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                         cubeGemm->PrefetchNext(params, next, next / cols, next % cols, false, true,
                                                !streamDy || next / cols == readyGroup);
                     }
-                    // AIV0 waits for the full N width of the oldest M row.
-                    // Release each completed tile after FIX so the first row
-                    // need not wait for this core's remaining row tiles.
-                    SyncFunc<HardEvent::FIX_S>();
-                    AscendC::AtomicAdd(ready + row * MegaMoeImpl::INT_CACHELINE, 1);
+                    // Overlap FIX drain of the previous tile with MMAD of the next tile.
+                    retirePending();
+                    fixSlot ^= 1U;
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+                    pendingRow = row;
+                    hasPending = true;
                 }
+                retirePending();
             }
             ComputeStreamedSharedGradients(&persistentGemm, senderQuant);
             PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 0x7fffffffu);
@@ -1627,6 +1944,5 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         ComputeDBTiles();
         ComputeEarlyDw2();
         ComputeWgrad();
-        CubeWait();
     }
 }
